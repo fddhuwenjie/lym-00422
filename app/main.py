@@ -1,0 +1,672 @@
+from datetime import datetime, timedelta
+from typing import List, Optional
+from fastapi import FastAPI, Depends, HTTPException, status, UploadFile, File, Form
+from fastapi.responses import StreamingResponse, JSONResponse
+from fastapi.security import OAuth2PasswordRequestForm
+from sqlalchemy.orm import Session
+import io
+
+from .database import engine, get_db, Base
+from . import models, schemas, auth, utils, exporter
+
+Base.metadata.create_all(bind=engine)
+
+app = FastAPI(title="课程作业批改平台", version="1.0.0")
+
+
+def init_default_users(db: Session):
+    teacher = db.query(models.User).filter(models.User.username == "teacher1").first()
+    if not teacher:
+        hashed_pw = auth.get_password_hash("teacher123")
+        db.add(models.User(username="teacher1", hashed_password=hashed_pw, role="teacher"))
+    
+    student1 = db.query(models.User).filter(models.User.username == "2024001").first()
+    if not student1:
+        hashed_pw = auth.get_password_hash("student123")
+        db.add(models.User(username="2024001", hashed_password=hashed_pw, role="student"))
+    
+    student2 = db.query(models.User).filter(models.User.username == "2024002").first()
+    if not student2:
+        hashed_pw = auth.get_password_hash("student123")
+        db.add(models.User(username="2024002", hashed_password=hashed_pw, role="student"))
+    
+    db.commit()
+
+
+with next(get_db()) as db:
+    init_default_users(db)
+
+
+@app.post("/token", response_model=schemas.Token, tags=["认证"])
+async def login_for_access_token(
+    form_data: OAuth2PasswordRequestForm = Depends(),
+    db: Session = Depends(get_db)
+):
+    user = auth.authenticate_user(db, form_data.username, form_data.password)
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="用户名或密码错误",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    access_token_expires = timedelta(minutes=auth.ACCESS_TOKEN_EXPIRE_MINUTES)
+    access_token = auth.create_access_token(
+        data={"sub": user.username, "role": user.role},
+        expires_delta=access_token_expires
+    )
+    return {"access_token": access_token, "token_type": "bearer"}
+
+
+@app.post("/users/", response_model=schemas.UserResponse, tags=["用户管理"])
+def create_user(user: schemas.UserCreate, db: Session = Depends(get_db)):
+    db_user = db.query(models.User).filter(models.User.username == user.username).first()
+    if db_user:
+        raise HTTPException(status_code=400, detail="用户名已被注册")
+    if user.role not in ["teacher", "student", "admin"]:
+        raise HTTPException(status_code=400, detail="角色必须是 teacher、student 或 admin")
+    hashed_password = auth.get_password_hash(user.password)
+    db_user = models.User(
+        username=user.username,
+        hashed_password=hashed_password,
+        role=user.role
+    )
+    db.add(db_user)
+    db.commit()
+    db.refresh(db_user)
+    return db_user
+
+
+@app.get("/users/me/", response_model=schemas.UserResponse, tags=["用户管理"])
+async def read_users_me(current_user: models.User = Depends(auth.get_current_user)):
+    return current_user
+
+
+@app.post("/assignments/", response_model=schemas.AssignmentResponse, tags=["教师接口"])
+def create_assignment(
+    assignment: schemas.AssignmentCreate,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.require_role(["teacher"]))
+):
+    db_assignment = models.Assignment(
+        title=assignment.title,
+        description=assignment.description,
+        deadline=assignment.deadline,
+        creator_id=current_user.id
+    )
+    db.add(db_assignment)
+    db.commit()
+    db.refresh(db_assignment)
+    return db_assignment
+
+
+@app.get("/assignments/", response_model=List[schemas.AssignmentResponse], tags=["作业管理"])
+def list_assignments(
+    skip: int = 0,
+    limit: int = 100,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.get_current_user)
+):
+    assignments = db.query(models.Assignment).filter(
+        models.Assignment.is_active == True
+    ).offset(skip).limit(limit).all()
+    return assignments
+
+
+@app.get("/assignments/{assignment_id}", response_model=schemas.AssignmentResponse, tags=["作业管理"])
+def get_assignment(
+    assignment_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.get_current_user)
+):
+    assignment = db.query(models.Assignment).filter(models.Assignment.id == assignment_id).first()
+    if not assignment:
+        raise HTTPException(status_code=404, detail="作业不存在")
+    return assignment
+
+
+@app.post("/assignments/{assignment_id}/rubrics/", response_model=schemas.RubricResponse, tags=["教师接口"])
+def upload_rubric(
+    assignment_id: int,
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.require_role(["teacher"]))
+):
+    assignment = db.query(models.Assignment).filter(models.Assignment.id == assignment_id).first()
+    if not assignment:
+        raise HTTPException(status_code=404, detail="作业不存在")
+    
+    if not utils.validate_file_extension(file.filename, {".txt", ".md", ".pdf", ".docx", ".xlsx"}):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="非法文件格式。评分细则仅支持 .txt, .md, .pdf, .docx, .xlsx 格式"
+        )
+    
+    content = file.file.read().decode("utf-8", errors="ignore")
+    
+    latest_rubric = db.query(models.Rubric).filter(
+        models.Rubric.assignment_id == assignment_id
+    ).order_by(models.Rubric.version.desc()).first()
+    new_version = latest_rubric.version + 1 if latest_rubric else 1
+    
+    db_rubric = models.Rubric(
+        assignment_id=assignment_id,
+        version=new_version,
+        content=content
+    )
+    db.add(db_rubric)
+    db.commit()
+    db.refresh(db_rubric)
+    return db_rubric
+
+
+@app.get("/assignments/{assignment_id}/rubrics/", response_model=List[schemas.RubricResponse], tags=["评分规则"])
+def list_rubrics(
+    assignment_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.get_current_user)
+):
+    assignment = db.query(models.Assignment).filter(models.Assignment.id == assignment_id).first()
+    if not assignment:
+        raise HTTPException(status_code=404, detail="作业不存在")
+    
+    rubrics = db.query(models.Rubric).filter(
+        models.Rubric.assignment_id == assignment_id
+    ).order_by(models.Rubric.version.desc()).all()
+    return rubrics
+
+
+@app.post("/assignments/{assignment_id}/students/import", response_model=schemas.StudentImportResponse, tags=["教师接口"])
+def import_students(
+    assignment_id: int,
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.require_role(["teacher"]))
+):
+    assignment = db.query(models.Assignment).filter(models.Assignment.id == assignment_id).first()
+    if not assignment:
+        raise HTTPException(status_code=404, detail="作业不存在")
+    
+    students = utils.parse_student_list(file)
+    
+    existing_student_ids = {sa.student_id for sa in db.query(models.StudentAssignment).filter(
+        models.StudentAssignment.assignment_id == assignment_id
+    ).all()}
+    
+    success_count = 0
+    failed_count = 0
+    errors = []
+    
+    seen_ids = set()
+    for student_id, student_name in students:
+        if student_id in seen_ids:
+            failed_count += 1
+            errors.append(f"重复学号: {student_id} - {student_name} (文件内重复)")
+            continue
+        seen_ids.add(student_id)
+        
+        if student_id in existing_student_ids:
+            failed_count += 1
+            errors.append(f"重复学号: {student_id} - {student_name} (已存在于作业名单中)")
+            continue
+        
+        db_student = models.StudentAssignment(
+            assignment_id=assignment_id,
+            student_id=student_id,
+            student_name=student_name
+        )
+        db.add(db_student)
+        success_count += 1
+    
+    db.commit()
+    
+    return schemas.StudentImportResponse(
+        success_count=success_count,
+        failed_count=failed_count,
+        errors=errors
+    )
+
+
+@app.get("/assignments/{assignment_id}/students/", response_model=List[schemas.StudentAssignmentResponse], tags=["学生管理"])
+def list_assignment_students(
+    assignment_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.get_current_user)
+):
+    assignment = db.query(models.Assignment).filter(models.Assignment.id == assignment_id).first()
+    if not assignment:
+        raise HTTPException(status_code=404, detail="作业不存在")
+    
+    students = db.query(models.StudentAssignment).filter(
+        models.StudentAssignment.assignment_id == assignment_id
+    ).all()
+    return students
+
+
+@app.post("/assignments/{assignment_id}/submit", response_model=schemas.SubmissionResponse, tags=["学生接口"])
+def submit_assignment(
+    assignment_id: int,
+    content: Optional[str] = Form(None),
+    file: Optional[UploadFile] = File(None),
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.require_role(["student"]))
+):
+    assignment = db.query(models.Assignment).filter(models.Assignment.id == assignment_id).first()
+    if not assignment:
+        raise HTTPException(status_code=404, detail="作业不存在")
+    
+    enrolled = db.query(models.StudentAssignment).filter(
+        models.StudentAssignment.assignment_id == assignment_id,
+        models.StudentAssignment.student_id == current_user.username
+    ).first()
+    
+    if not enrolled:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="您不在该作业的学生名单中，无法提交"
+        )
+    
+    if file and not utils.validate_file_extension(file.filename, utils.ALLOWED_EXTENSIONS):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"非法文件格式。仅支持: {', '.join(utils.ALLOWED_EXTENSIONS)}"
+        )
+    
+    is_late = datetime.utcnow() > assignment.deadline
+    if is_late:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="提交时间已过截止日期，不允许提交"
+        )
+    
+    if not content and not file:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="请提供提交内容或附件"
+        )
+    
+    existing_submission = db.query(models.Submission).filter(
+        models.Submission.assignment_id == assignment_id,
+        models.Submission.student_id == current_user.username
+    ).order_by(models.Submission.version.desc()).first()
+    
+    new_version = existing_submission.version + 1 if existing_submission else 1
+    
+    attachment_path = None
+    if file:
+        attachment_path = utils.save_uploaded_file(file, "submissions", current_user.username, assignment_id)
+    
+    db_submission = models.Submission(
+        assignment_id=assignment_id,
+        student_id=current_user.username,
+        student_name=enrolled.student_name,
+        version=new_version,
+        content=content,
+        attachment_path=attachment_path,
+        is_late=is_late
+    )
+    db.add(db_submission)
+    db.commit()
+    db.refresh(db_submission)
+    
+    return db_submission
+
+
+@app.get("/assignments/{assignment_id}/submissions/", response_model=List[schemas.SubmissionResponse], tags=["提交管理"])
+def list_submissions(
+    assignment_id: int,
+    student_id: Optional[str] = None,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.get_current_user)
+):
+    assignment = db.query(models.Assignment).filter(models.Assignment.id == assignment_id).first()
+    if not assignment:
+        raise HTTPException(status_code=404, detail="作业不存在")
+    
+    query = db.query(models.Submission).filter(models.Submission.assignment_id == assignment_id)
+    
+    if current_user.role == "student":
+        query = query.filter(models.Submission.student_id == current_user.username)
+    elif student_id:
+        query = query.filter(models.Submission.student_id == student_id)
+    
+    submissions = query.order_by(models.Submission.submitted_at.desc()).all()
+    return submissions
+
+
+@app.get("/submissions/{submission_id}", response_model=schemas.SubmissionResponse, tags=["提交管理"])
+def get_submission(
+    submission_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.get_current_user)
+):
+    submission = db.query(models.Submission).filter(models.Submission.id == submission_id).first()
+    if not submission:
+        raise HTTPException(status_code=404, detail="提交不存在")
+    
+    if current_user.role == "student" and submission.student_id != current_user.username:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="您无权查看他人的提交"
+        )
+    
+    return submission
+
+
+@app.post("/assignments/{assignment_id}/grading-batches/", response_model=schemas.GradingBatchResponse, tags=["教师接口"])
+def create_grading_batch(
+    assignment_id: int,
+    batch_data: schemas.GradingBatchCreate,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.require_role(["teacher"]))
+):
+    assignment = db.query(models.Assignment).filter(models.Assignment.id == assignment_id).first()
+    if not assignment:
+        raise HTTPException(status_code=404, detail="作业不存在")
+    
+    rubric_id = batch_data.rubric_id
+    if not rubric_id:
+        latest_rubric = db.query(models.Rubric).filter(
+            models.Rubric.assignment_id == assignment_id
+        ).order_by(models.Rubric.version.desc()).first()
+        if not latest_rubric:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="请先上传评分细则"
+            )
+        rubric_id = latest_rubric.id
+    else:
+        rubric = db.query(models.Rubric).filter(
+            models.Rubric.id == rubric_id,
+            models.Rubric.assignment_id == assignment_id
+        ).first()
+        if not rubric:
+            raise HTTPException(status_code=404, detail="评分规则不存在")
+    
+    db_batch = models.GradingBatch(
+        assignment_id=assignment_id,
+        rubric_id=rubric_id,
+        name=batch_data.name,
+        created_by=current_user.id
+    )
+    db.add(db_batch)
+    db.commit()
+    db.refresh(db_batch)
+    
+    return db_batch
+
+
+@app.post("/grading-batches/{batch_id}/start", tags=["教师接口"])
+def start_grading(
+    batch_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.require_role(["teacher"]))
+):
+    batch = db.query(models.GradingBatch).filter(models.GradingBatch.id == batch_id).first()
+    if not batch:
+        raise HTTPException(status_code=404, detail="批改批次不存在")
+    
+    rubric = db.query(models.Rubric).filter(models.Rubric.id == batch.rubric_id).first()
+    if not rubric:
+        raise HTTPException(status_code=404, detail="评分规则不存在")
+    
+    all_submissions = db.query(models.Submission).filter(
+        models.Submission.assignment_id == batch.assignment_id
+    ).order_by(models.Submission.version.desc()).all()
+    
+    latest_submissions = {}
+    for sub in all_submissions:
+        if sub.student_id not in latest_submissions:
+            latest_submissions[sub.student_id] = sub
+    submissions = list(latest_submissions.values())
+    
+    graded_count = 0
+    logs = []
+    
+    for submission in submissions:
+        existing_grade = db.query(models.Grade).filter(
+            models.Grade.batch_id == batch_id,
+            models.Grade.submission_id == submission.id
+        ).first()
+        
+        if existing_grade:
+            logs.append({
+                "student_id": submission.student_id,
+                "student_name": submission.student_name,
+                "action": "跳过",
+                "details": "该提交已在此批次中批改过"
+            })
+            continue
+        
+        auto_score, auto_feedback = utils.auto_grade_submission(
+            submission.content or "",
+            rubric.content
+        )
+        
+        final_score = utils.calculate_final_score(auto_score)
+        combined_feedback = utils.combine_feedback(auto_feedback, "")
+        
+        db_grade = models.Grade(
+            submission_id=submission.id,
+            batch_id=batch_id,
+            student_id=submission.student_id,
+            auto_score=auto_score,
+            manual_score=None,
+            final_score=final_score,
+            auto_feedback=auto_feedback,
+            manual_feedback=None,
+            combined_feedback=combined_feedback,
+            graded_by=current_user.id
+        )
+        db.add(db_grade)
+        
+        db_log = models.GradingLog(
+            batch_id=batch_id,
+            student_id=submission.student_id,
+            student_name=submission.student_name,
+            action="自动批改",
+            details=f"自动评分: {auto_score}分",
+            created_by=current_user.id
+        )
+        db.add(db_log)
+        
+        graded_count += 1
+        logs.append({
+            "student_id": submission.student_id,
+            "student_name": submission.student_name,
+            "action": "自动批改完成",
+            "details": f"自动评分: {auto_score}分"
+        })
+    
+    db.commit()
+    
+    return {
+        "message": f"批量批改完成",
+        "graded_count": graded_count,
+        "total_count": len(submissions),
+        "logs": logs
+    }
+
+
+@app.put("/grades/{grade_id}/manual", response_model=schemas.GradeResponse, tags=["教师接口"])
+def update_manual_grade(
+    grade_id: int,
+    grade_data: schemas.ManualGradeUpdate,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.require_role(["teacher"]))
+):
+    grade = db.query(models.Grade).filter(models.Grade.id == grade_id).first()
+    if not grade:
+        raise HTTPException(status_code=404, detail="评分记录不存在")
+    
+    if grade_data.manual_score < 0 or grade_data.manual_score > 100:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="分数必须在 0-100 之间"
+        )
+    
+    grade.manual_score = grade_data.manual_score
+    grade.manual_feedback = grade_data.manual_feedback
+    grade.final_score = utils.calculate_final_score(grade.auto_score, grade_data.manual_score)
+    grade.combined_feedback = utils.combine_feedback(grade.auto_feedback, grade_data.manual_feedback)
+    grade.graded_at = datetime.utcnow()
+    grade.graded_by = current_user.id
+    
+    db_log = models.GradingLog(
+        batch_id=grade.batch_id,
+        student_id=grade.student_id,
+        student_name=db.query(models.Submission).filter(models.Submission.id == grade.submission_id).first().student_name,
+        action="人工批改",
+        details=f"人工评分: {grade_data.manual_score}分",
+        created_by=current_user.id
+    )
+    db.add(db_log)
+    
+    db.commit()
+    db.refresh(grade)
+    
+    return grade
+
+
+@app.get("/grading-batches/{batch_id}/grades/", response_model=List[schemas.GradeResponse], tags=["成绩查询"])
+def list_grades(
+    batch_id: int,
+    student_id: Optional[str] = None,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.get_current_user)
+):
+    batch = db.query(models.GradingBatch).filter(models.GradingBatch.id == batch_id).first()
+    if not batch:
+        raise HTTPException(status_code=404, detail="批改批次不存在")
+    
+    query = db.query(models.Grade).filter(models.Grade.batch_id == batch_id)
+    
+    if current_user.role == "student":
+        query = query.filter(models.Grade.student_id == current_user.username)
+    elif student_id:
+        query = query.filter(models.Grade.student_id == student_id)
+    
+    grades = query.all()
+    return grades
+
+
+@app.get("/grading-batches/{batch_id}/logs/", response_model=List[schemas.GradingLogResponse], tags=["批改日志"])
+def list_grading_logs(
+    batch_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.get_current_user)
+):
+    batch = db.query(models.GradingBatch).filter(models.GradingBatch.id == batch_id).first()
+    if not batch:
+        raise HTTPException(status_code=404, detail="批改批次不存在")
+    
+    logs = db.query(models.GradingLog).filter(
+        models.GradingLog.batch_id == batch_id
+    ).order_by(models.GradingLog.created_at).all()
+    
+    return logs
+
+
+@app.get("/assignments/{assignment_id}/grading-batches/", response_model=List[schemas.GradingBatchResponse], tags=["批改批次"])
+def list_grading_batches(
+    assignment_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.get_current_user)
+):
+    assignment = db.query(models.Assignment).filter(models.Assignment.id == assignment_id).first()
+    if not assignment:
+        raise HTTPException(status_code=404, detail="作业不存在")
+    
+    batches = db.query(models.GradingBatch).filter(
+        models.GradingBatch.assignment_id == assignment_id
+    ).order_by(models.GradingBatch.created_at.desc()).all()
+    
+    return batches
+
+
+@app.get("/export/assignments/{assignment_id}/grades", tags=["导出功能"])
+def export_grades(
+    assignment_id: int,
+    batch_id: Optional[int] = None,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.require_role(["teacher"]))
+):
+    excel_data = exporter.export_grades_to_excel(db, assignment_id, batch_id)
+    
+    batch_name = "最新批次"
+    if batch_id:
+        batch = db.query(models.GradingBatch).filter(models.GradingBatch.id == batch_id).first()
+        if batch:
+            batch_name = batch.name
+    
+    from urllib.parse import quote
+    filename = f"成绩表_{batch_name}.xlsx"
+    return StreamingResponse(
+        io.BytesIO(excel_data),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}"
+        }
+    )
+
+
+@app.get("/export/assignments/{assignment_id}/missing", tags=["导出功能"])
+def export_missing_students(
+    assignment_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.require_role(["teacher"]))
+):
+    excel_data = exporter.export_missing_to_excel(db, assignment_id)
+    
+    from urllib.parse import quote
+    filename = f"缺交名单_作业{assignment_id}.xlsx"
+    return StreamingResponse(
+        io.BytesIO(excel_data),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}"
+        }
+    )
+
+
+@app.get("/export/assignments/{assignment_id}/logs", tags=["导出功能"])
+def export_grading_logs(
+    assignment_id: int,
+    batch_id: Optional[int] = None,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.require_role(["teacher"]))
+):
+    excel_data = exporter.export_grading_logs_to_excel(db, assignment_id, batch_id)
+    
+    from urllib.parse import quote
+    filename = f"批改日志_作业{assignment_id}.xlsx"
+    return StreamingResponse(
+        io.BytesIO(excel_data),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}"
+        }
+    )
+
+
+@app.get("/", tags=["根路径"])
+async def root():
+    return {
+        "message": "课程作业批改平台 API",
+        "version": "1.0.0",
+        "docs": "/docs",
+        "default_accounts": {
+            "teacher": {"username": "teacher1", "password": "teacher123"},
+            "students": [
+                {"username": "2024001", "password": "student123"},
+                {"username": "2024002", "password": "student123"}
+            ]
+        }
+    }
+
+
+@app.exception_handler(HTTPException)
+async def http_exception_handler(request, exc):
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"error": exc.detail}
+    )

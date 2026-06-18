@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+homework.db
+test_homework.db
+uploads/
