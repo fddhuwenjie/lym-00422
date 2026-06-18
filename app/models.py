@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, Float, DateTime, ForeignKey, Text, Boolean
+from sqlalchemy import Column, Integer, String, Float, DateTime, ForeignKey, Text, Boolean, JSON
 from sqlalchemy.orm import relationship
 from datetime import datetime
 from .database import Base
@@ -44,6 +44,41 @@ class Rubric(Base):
     created_at = Column(DateTime, default=datetime.utcnow)
 
     assignment = relationship("Assignment", back_populates="rubrics")
+    rule_items = relationship("RubricRuleItem", back_populates="rubric", cascade="all, delete-orphan", order_by="RubricRuleItem.order_index")
+
+
+class RubricRuleItem(Base):
+    __tablename__ = "rubric_rule_items"
+
+    id = Column(Integer, primary_key=True, index=True)
+    rubric_id = Column(Integer, ForeignKey("rubrics.id"), nullable=False)
+    name = Column(String(200), nullable=False)
+    score = Column(Float, nullable=False, default=0.0)
+    match_condition = Column(Text, nullable=True)
+    deduct_condition = Column(Text, nullable=True)
+    description = Column(Text, nullable=True)
+    order_index = Column(Integer, default=0)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    rubric = relationship("Rubric", back_populates="rule_items")
+
+
+class GradeRuleDetail(Base):
+    __tablename__ = "grade_rule_details"
+
+    id = Column(Integer, primary_key=True, index=True)
+    grade_id = Column(Integer, ForeignKey("grades.id"), nullable=False)
+    rule_item_id = Column(Integer, ForeignKey("rubric_rule_items.id"), nullable=True)
+    rule_name = Column(String(200), nullable=False)
+    rule_score = Column(Float, nullable=False, default=0.0)
+    matched = Column(Boolean, default=False)
+    score_got = Column(Float, default=0.0)
+    deducted = Column(Float, default=0.0)
+    reason = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    grade = relationship("Grade", back_populates="rule_details")
+    rule_item = relationship("RubricRuleItem")
 
 
 class StudentAssignment(Base):
@@ -109,6 +144,7 @@ class Grade(Base):
 
     submission = relationship("Submission", back_populates="grades")
     batch = relationship("GradingBatch", back_populates="grades")
+    rule_details = relationship("GradeRuleDetail", back_populates="grade", cascade="all, delete-orphan")
 
 
 class GradingLog(Base):
@@ -124,3 +160,19 @@ class GradingLog(Base):
     created_by = Column(Integer, ForeignKey("users.id"))
 
     batch = relationship("GradingBatch", back_populates="logs")
+
+
+class ExportRecord(Base):
+    __tablename__ = "export_records"
+
+    id = Column(Integer, primary_key=True, index=True)
+    export_type = Column(String(50), nullable=False)
+    assignment_id = Column(Integer, ForeignKey("assignments.id"), nullable=False)
+    batch_id = Column(Integer, ForeignKey("grading_batches.id"), nullable=True)
+    rubric_version = Column(Integer, nullable=True)
+    query_params = Column(JSON, nullable=True)
+    generated_at = Column(DateTime, default=datetime.utcnow)
+    generated_by = Column(Integer, ForeignKey("users.id"))
+    filename = Column(String(500))
+    record_count = Column(Integer, default=0)
+    note = Column(Text, nullable=True)

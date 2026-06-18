@@ -1,5 +1,5 @@
 from datetime import datetime, timedelta
-from typing import List, Optional
+from typing import List, Optional, Dict, Any
 from fastapi import FastAPI, Depends, HTTPException, status, UploadFile, File, Form
 from fastapi.responses import StreamingResponse, JSONResponse
 from fastapi.security import OAuth2PasswordRequestForm
@@ -173,6 +173,206 @@ def list_rubrics(
         models.Rubric.assignment_id == assignment_id
     ).order_by(models.Rubric.version.desc()).all()
     return rubrics
+
+
+@app.get("/rubrics/{rubric_id}", response_model=schemas.RubricWithRulesResponse, tags=["评分规则"])
+def get_rubric_detail(
+    rubric_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.get_current_user)
+):
+    rubric = db.query(models.Rubric).filter(models.Rubric.id == rubric_id).first()
+    if not rubric:
+        raise HTTPException(status_code=404, detail="评分规则不存在")
+    resp = schemas.RubricWithRulesResponse.model_validate(rubric)
+    resp.total_score = sum(float(item.score or 0.0) for item in rubric.rule_items)
+    return resp
+
+
+@app.post("/assignments/{assignment_id}/rubrics/structured", response_model=schemas.RubricWithRulesResponse, tags=["评分规则"])
+def create_structured_rubric(
+    assignment_id: int,
+    rubric_data: schemas.BatchCreateRuleItems,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.require_role(["teacher"]))
+):
+    assignment = db.query(models.Assignment).filter(models.Assignment.id == assignment_id).first()
+    if not assignment:
+        raise HTTPException(status_code=404, detail="作业不存在")
+
+    for item in rubric_data.rule_items:
+        if item.match_condition:
+            utils.validate_condition_format(item.match_condition, f"规则 '{item.name}' 的匹配条件")
+        if item.deduct_condition:
+            utils.validate_condition_format(item.deduct_condition, f"规则 '{item.name}' 的扣分条件")
+
+    names = [item.name for item in rubric_data.rule_items]
+    if len(names) != len(set(names)):
+        dup_names = list(set([n for n in names if names.count(n) > 1]))
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"存在重复的规则名称: {', '.join(dup_names)}"
+        )
+
+    total = sum(item.score for item in rubric_data.rule_items)
+    if total > 100:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"所有规则项总分 ({total}) 不能超过 100 分"
+        )
+
+    latest_rubric = db.query(models.Rubric).filter(
+        models.Rubric.assignment_id == assignment_id
+    ).order_by(models.Rubric.version.desc()).first()
+    new_version = latest_rubric.version + 1 if latest_rubric else 1
+
+    content = utils.build_rubric_text_snapshot(rubric_data.rule_items)
+
+    db_rubric = models.Rubric(
+        assignment_id=assignment_id,
+        version=new_version,
+        content=content
+    )
+    db.add(db_rubric)
+    db.flush()
+
+    for idx, item in enumerate(rubric_data.rule_items):
+        db_item = models.RubricRuleItem(
+            rubric_id=db_rubric.id,
+            name=item.name,
+            score=item.score,
+            match_condition=item.match_condition,
+            deduct_condition=item.deduct_condition,
+            description=item.description,
+            order_index=item.order_index if item.order_index != 0 else idx
+        )
+        db.add(db_item)
+
+    db.commit()
+    db.refresh(db_rubric)
+
+    resp = schemas.RubricWithRulesResponse.model_validate(db_rubric)
+    resp.total_score = total
+    return resp
+
+
+@app.post("/rubrics/{rubric_id}/rule-items", response_model=schemas.RubricRuleItemResponse, tags=["评分规则"])
+def add_rule_item(
+    rubric_id: int,
+    item_data: schemas.RubricRuleItemCreate,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.require_role(["teacher"]))
+):
+    rubric = db.query(models.Rubric).filter(models.Rubric.id == rubric_id).first()
+    if not rubric:
+        raise HTTPException(status_code=404, detail="评分规则不存在")
+
+    existing = db.query(models.RubricRuleItem).filter(
+        models.RubricRuleItem.rubric_id == rubric_id,
+        models.RubricRuleItem.name == item_data.name
+    ).first()
+    if existing:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"规则名称 '{item_data.name}' 已存在于当前评分规则中"
+        )
+
+    current_total = sum(float(i.score or 0.0) for i in rubric.rule_items)
+    if current_total + item_data.score > 100:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"新增后规则总分 ({current_total + item_data.score}) 将超过 100 分"
+        )
+
+    if item_data.match_condition:
+        utils.validate_condition_format(item_data.match_condition, "匹配条件")
+    if item_data.deduct_condition:
+        utils.validate_condition_format(item_data.deduct_condition, "扣分条件")
+
+    max_idx = max((i.order_index for i in rubric.rule_items), default=-1)
+    db_item = models.RubricRuleItem(
+        rubric_id=rubric_id,
+        name=item_data.name,
+        score=item_data.score,
+        match_condition=item_data.match_condition,
+        deduct_condition=item_data.deduct_condition,
+        description=item_data.description,
+        order_index=item_data.order_index if item_data.order_index != 0 else max_idx + 1
+    )
+    db.add(db_item)
+    db.commit()
+    db.refresh(db_item)
+    return db_item
+
+
+@app.put("/rule-items/{item_id}", response_model=schemas.RubricRuleItemResponse, tags=["评分规则"])
+def update_rule_item(
+    item_id: int,
+    item_data: schemas.RubricRuleItemUpdate,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.require_role(["teacher"]))
+):
+    item = db.query(models.RubricRuleItem).filter(models.RubricRuleItem.id == item_id).first()
+    if not item:
+        raise HTTPException(status_code=404, detail="规则项不存在")
+
+    if item_data.name is not None:
+        if not item_data.name.strip():
+            raise HTTPException(status_code=400, detail="规则名称不能为空")
+        dup = db.query(models.RubricRuleItem).filter(
+            models.RubricRuleItem.rubric_id == item.rubric_id,
+            models.RubricRuleItem.name == item_data.name.strip(),
+            models.RubricRuleItem.id != item_id
+        ).first()
+        if dup:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"规则名称 '{item_data.name}' 已存在"
+            )
+        item.name = item_data.name.strip()
+
+    if item_data.score is not None:
+        if item_data.score < 0:
+            raise HTTPException(status_code=400, detail="规则分值不能为负数")
+        other_total = sum(float(i.score or 0.0) for i in item.rubric.rule_items if i.id != item_id)
+        if other_total + item_data.score > 100:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"修改后规则总分 ({other_total + item_data.score}) 将超过 100 分"
+            )
+        item.score = item_data.score
+
+    if item_data.match_condition is not None:
+        utils.validate_condition_format(item_data.match_condition, "匹配条件")
+        item.match_condition = item_data.match_condition
+
+    if item_data.deduct_condition is not None:
+        utils.validate_condition_format(item_data.deduct_condition, "扣分条件")
+        item.deduct_condition = item_data.deduct_condition
+
+    if item_data.description is not None:
+        item.description = item_data.description
+
+    if item_data.order_index is not None:
+        item.order_index = item_data.order_index
+
+    db.commit()
+    db.refresh(item)
+    return item
+
+
+@app.delete("/rule-items/{item_id}", tags=["评分规则"])
+def delete_rule_item(
+    item_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.require_role(["teacher"]))
+):
+    item = db.query(models.RubricRuleItem).filter(models.RubricRuleItem.id == item_id).first()
+    if not item:
+        raise HTTPException(status_code=404, detail="规则项不存在")
+    db.delete(item)
+    db.commit()
+    return {"message": "规则项已删除"}
 
 
 @app.post("/assignments/{assignment_id}/students/import", response_model=schemas.StudentImportResponse, tags=["教师接口"])
@@ -404,31 +604,38 @@ def start_grading(
     batch = db.query(models.GradingBatch).filter(models.GradingBatch.id == batch_id).first()
     if not batch:
         raise HTTPException(status_code=404, detail="批改批次不存在")
-    
+
     rubric = db.query(models.Rubric).filter(models.Rubric.id == batch.rubric_id).first()
     if not rubric:
         raise HTTPException(status_code=404, detail="评分规则不存在")
-    
+
+    rule_items = db.query(models.RubricRuleItem).filter(
+        models.RubricRuleItem.rubric_id == rubric.id
+    ).order_by(models.RubricRuleItem.order_index).all()
+
     all_submissions = db.query(models.Submission).filter(
         models.Submission.assignment_id == batch.assignment_id
     ).order_by(models.Submission.version.desc()).all()
-    
+
     latest_submissions = {}
     for sub in all_submissions:
         if sub.student_id not in latest_submissions:
             latest_submissions[sub.student_id] = sub
     submissions = list(latest_submissions.values())
-    
+
     graded_count = 0
+    skipped_count = 0
     logs = []
-    
+    has_structured_rules = len(rule_items) > 0
+
     for submission in submissions:
         existing_grade = db.query(models.Grade).filter(
             models.Grade.batch_id == batch_id,
             models.Grade.submission_id == submission.id
         ).first()
-        
+
         if existing_grade:
+            skipped_count += 1
             logs.append({
                 "student_id": submission.student_id,
                 "student_name": submission.student_name,
@@ -436,15 +643,22 @@ def start_grading(
                 "details": "该提交已在此批次中批改过"
             })
             continue
-        
-        auto_score, auto_feedback = utils.auto_grade_submission(
-            submission.content or "",
-            rubric.content
-        )
-        
+
+        if has_structured_rules:
+            auto_score, auto_feedback, rule_results = utils.auto_grade_by_rules(
+                submission.content or "",
+                rule_items
+            )
+        else:
+            auto_score, auto_feedback = utils.auto_grade_submission(
+                submission.content or "",
+                rubric.content
+            )
+            rule_results = []
+
         final_score = utils.calculate_final_score(auto_score)
         combined_feedback = utils.combine_feedback(auto_feedback, "")
-        
+
         db_grade = models.Grade(
             submission_id=submission.id,
             batch_id=batch_id,
@@ -458,33 +672,77 @@ def start_grading(
             graded_by=current_user.id
         )
         db.add(db_grade)
-        
+        db.flush()
+
+        if has_structured_rules and rule_results:
+            rule_item_map = {item.name: item.id for item in rule_items}
+            for rr in rule_results:
+                db_detail = models.GradeRuleDetail(
+                    grade_id=db_grade.id,
+                    rule_item_id=rule_item_map.get(rr.rule_name),
+                    rule_name=rr.rule_name,
+                    rule_score=rr.rule_score,
+                    matched=rr.matched,
+                    score_got=rr.score_got,
+                    deducted=rr.deducted,
+                    reason=rr.reason
+                )
+                db.add(db_detail)
+
+        rule_summary = ", ".join([f"{rr.rule_name}:{rr.score_got:.0f}" for rr in rule_results]) if rule_results else ""
+        detail_msg = f"自动评分: {auto_score}分"
+        if rule_summary:
+            detail_msg += f" ({rule_summary})"
+
         db_log = models.GradingLog(
             batch_id=batch_id,
             student_id=submission.student_id,
             student_name=submission.student_name,
             action="自动批改",
-            details=f"自动评分: {auto_score}分",
+            details=detail_msg,
             created_by=current_user.id
         )
         db.add(db_log)
-        
+
         graded_count += 1
         logs.append({
             "student_id": submission.student_id,
             "student_name": submission.student_name,
             "action": "自动批改完成",
-            "details": f"自动评分: {auto_score}分"
+            "details": detail_msg,
+            "rule_details": [rr.model_dump() for rr in rule_results]
         })
-    
+
     db.commit()
-    
+
     return {
         "message": f"批量批改完成",
         "graded_count": graded_count,
+        "skipped_count": skipped_count,
         "total_count": len(submissions),
+        "used_structured_rules": has_structured_rules,
+        "rules_version": rubric.version,
         "logs": logs
     }
+
+
+@app.get("/grades/{grade_id}", response_model=schemas.GradeDetailResponse, tags=["成绩查询"])
+def get_grade_detail(
+    grade_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.get_current_user)
+):
+    grade = db.query(models.Grade).filter(models.Grade.id == grade_id).first()
+    if not grade:
+        raise HTTPException(status_code=404, detail="评分记录不存在")
+
+    if current_user.role == "student" and grade.student_id != current_user.username:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="您无权查看他人的成绩"
+        )
+
+    return grade
 
 
 @app.put("/grades/{grade_id}/manual", response_model=schemas.GradeResponse, tags=["教师接口"])
@@ -583,23 +841,62 @@ def list_grading_batches(
     return batches
 
 
+def _save_export_record(
+    db: Session,
+    export_type: str,
+    assignment_id: int,
+    batch_id: Optional[int],
+    rubric_version: Optional[int],
+    query_params: Dict[str, Any],
+    generated_by: int,
+    filename: str,
+    record_count: int,
+    note: Optional[str] = None
+) -> models.ExportRecord:
+    rec = models.ExportRecord(
+        export_type=export_type,
+        assignment_id=assignment_id,
+        batch_id=batch_id,
+        rubric_version=rubric_version,
+        query_params=query_params,
+        generated_by=generated_by,
+        filename=filename,
+        record_count=record_count,
+        note=note
+    )
+    db.add(rec)
+    db.commit()
+    db.refresh(rec)
+    return rec
+
+
 @app.get("/export/assignments/{assignment_id}/grades", tags=["导出功能"])
 def export_grades(
     assignment_id: int,
     batch_id: Optional[int] = None,
+    student_id: Optional[str] = None,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(auth.require_role(["teacher"]))
 ):
-    excel_data = exporter.export_grades_to_excel(db, assignment_id, batch_id)
-    
-    batch_name = "最新批次"
-    if batch_id:
-        batch = db.query(models.GradingBatch).filter(models.GradingBatch.id == batch_id).first()
-        if batch:
-            batch_name = batch.name
-    
+    qp = {"batch_id": batch_id, "student_id": student_id}
+    excel_data, record_count, meta_info = exporter.export_grades_to_excel(db, assignment_id, batch_id, query_params=qp)
+
     from urllib.parse import quote
-    filename = f"成绩表_{batch_name}.xlsx"
+    filename = f"成绩表_{meta_info['batch_name']}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
+
+    _save_export_record(
+        db=db,
+        export_type="grades",
+        assignment_id=assignment_id,
+        batch_id=meta_info.get("batch_id"),
+        rubric_version=meta_info.get("rubric_version"),
+        query_params=qp,
+        generated_by=current_user.id,
+        filename=filename,
+        record_count=record_count,
+        note=f"作业: {meta_info['assignment_title']}, 批次: {meta_info['batch_name']}"
+    )
+
     return StreamingResponse(
         io.BytesIO(excel_data),
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -615,10 +912,25 @@ def export_missing_students(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(auth.require_role(["teacher"]))
 ):
-    excel_data = exporter.export_missing_to_excel(db, assignment_id)
-    
+    qp: Dict[str, Any] = {}
+    excel_data, record_count, meta_info = exporter.export_missing_to_excel(db, assignment_id, query_params=qp)
+
     from urllib.parse import quote
-    filename = f"缺交名单_作业{assignment_id}.xlsx"
+    filename = f"缺交名单_作业{assignment_id}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
+
+    _save_export_record(
+        db=db,
+        export_type="missing",
+        assignment_id=assignment_id,
+        batch_id=None,
+        rubric_version=None,
+        query_params=qp,
+        generated_by=current_user.id,
+        filename=filename,
+        record_count=record_count,
+        note=f"作业: {meta_info['assignment_title']}"
+    )
+
     return StreamingResponse(
         io.BytesIO(excel_data),
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -635,10 +947,25 @@ def export_grading_logs(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(auth.require_role(["teacher"]))
 ):
-    excel_data = exporter.export_grading_logs_to_excel(db, assignment_id, batch_id)
-    
+    qp = {"batch_id": batch_id}
+    excel_data, record_count, meta_info = exporter.export_grading_logs_to_excel(db, assignment_id, batch_id, query_params=qp)
+
     from urllib.parse import quote
-    filename = f"批改日志_作业{assignment_id}.xlsx"
+    filename = f"批改日志_作业{assignment_id}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
+
+    _save_export_record(
+        db=db,
+        export_type="logs",
+        assignment_id=assignment_id,
+        batch_id=meta_info.get("batch_id"),
+        rubric_version=meta_info.get("rubric_version"),
+        query_params=qp,
+        generated_by=current_user.id,
+        filename=filename,
+        record_count=record_count,
+        note=f"作业: {meta_info['assignment_title']}"
+    )
+
     return StreamingResponse(
         io.BytesIO(excel_data),
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -646,6 +973,36 @@ def export_grading_logs(
             "Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}"
         }
     )
+
+
+@app.get("/export-records/", response_model=List[schemas.ExportRecordResponse], tags=["导出记录"])
+def list_export_records(
+    assignment_id: Optional[int] = None,
+    export_type: Optional[str] = None,
+    skip: int = 0,
+    limit: int = 100,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.require_role(["teacher"]))
+):
+    query = db.query(models.ExportRecord)
+    if assignment_id:
+        query = query.filter(models.ExportRecord.assignment_id == assignment_id)
+    if export_type:
+        query = query.filter(models.ExportRecord.export_type == export_type)
+    records = query.order_by(models.ExportRecord.generated_at.desc()).offset(skip).limit(limit).all()
+    return records
+
+
+@app.get("/export-records/{record_id}", response_model=schemas.ExportRecordResponse, tags=["导出记录"])
+def get_export_record(
+    record_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.require_role(["teacher"]))
+):
+    rec = db.query(models.ExportRecord).filter(models.ExportRecord.id == record_id).first()
+    if not rec:
+        raise HTTPException(status_code=404, detail="导出记录不存在")
+    return rec
 
 
 @app.get("/", tags=["根路径"])

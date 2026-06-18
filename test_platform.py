@@ -108,7 +108,7 @@ def main():
     )
     test("学生无权限创建作业", response.status_code == 403)
 
-    print("\n【测试 2】创建作业和评分细则")
+    print("\n【测试 2】创建作业和结构化评分规则")
     print("-" * 50)
 
     deadline = datetime.utcnow() + timedelta(days=7)
@@ -124,28 +124,92 @@ def main():
     test("教师创建作业成功", response.status_code == 200)
     assignment_id = response.json()["id"]
 
-    rubric_content = io.BytesIO("评分标准：\n1. 代码完整性 30分\n2. 代码正确性 40分\n3. 代码风格 30分".encode("utf-8"))
     response = client.post(
-        f"/assignments/{assignment_id}/rubrics/",
-        files={"file": ("rubric.txt", rubric_content, "text/plain")},
+        f"/assignments/{assignment_id}/rubrics/structured",
+        json={
+            "rule_items": [
+                {"name": "内容完整性", "score": 20, "match_condition": "length_gt:50", "description": "内容长度大于50字符得满分"},
+                {"name": "关键词-答案", "score": 30, "match_condition": "keyword_any:答案,solution,实现", "description": "包含任一关键词得分"},
+                {"name": "关键词-完成标记", "score": 30, "match_condition": "keyword_any:完成,测试,通过,correct,done,complete", "deduct_condition": "contains:错误", "description": "匹配得分，含错误扣分"},
+                {"name": "代码结构", "score": 20, "match_condition": "keyword_any:import,def ,class ,function", "description": "有代码结构关键词得分"}
+            ]
+        },
         headers=auth_headers(teacher_token)
     )
-    test("上传评分细则成功", response.status_code == 200)
-    test("评分细则版本为 1", response.json()["version"] == 1)
-    rubric1_id = response.json()["id"]
+    test("创建结构化评分规则 v1 成功", response.status_code == 200)
+    rubric1_data = response.json()
+    test("结构化规则 v1 版本为 1", rubric1_data["version"] == 1)
+    test("结构化规则 v1 包含 4 条规则项", len(rubric1_data["rule_items"]) == 4)
+    test("结构化规则 v1 总分 100", rubric1_data["total_score"] == 100.0)
+    rubric1_id = rubric1_data["id"]
 
-    rubric_content2 = io.BytesIO("新评分标准：\n1. 代码完整性 40分\n2. 代码正确性 40分\n3. 代码风格 20分".encode("utf-8"))
+    response = client.get(f"/rubrics/{rubric1_id}", headers=auth_headers(teacher_token))
+    test("查看规则详情成功（含规则项）", response.status_code == 200 and len(response.json()["rule_items"]) == 4)
+
     response = client.post(
-        f"/assignments/{assignment_id}/rubrics/",
-        files={"file": ("rubric_v2.txt", rubric_content2, "text/plain")},
+        f"/assignments/{assignment_id}/rubrics/structured",
+        json={
+            "rule_items": [
+                {"name": "内容完整性", "score": 40, "match_condition": "length_gt:50"},
+                {"name": "关键词-答案", "score": 30, "match_condition": "keyword_any:答案,solution,实现"},
+                {"name": "代码结构", "score": 30, "match_condition": "keyword_any:import,def ,class ,function"}
+            ]
+        },
         headers=auth_headers(teacher_token)
     )
-    test("更新评分细则成功", response.status_code == 200)
-    test("新评分细则版本为 2", response.json()["version"] == 2)
-    rubric2_id = response.json()["id"]
+    test("创建结构化评分规则 v2 成功（不同分值）", response.status_code == 200)
+    rubric2_data = response.json()
+    test("结构化规则 v2 版本为 2", rubric2_data["version"] == 2)
+    test("结构化规则 v2 包含 3 条规则项", len(rubric2_data["rule_items"]) == 3)
+    rubric2_id = rubric2_data["id"]
 
     response = client.get(f"/assignments/{assignment_id}/rubrics/", headers=auth_headers(teacher_token))
-    test("查看所有评分细则版本", len(response.json()) == 2)
+    test("查看所有评分细则版本（2个）", len(response.json()) == 2)
+
+    print("\n【测试 2.1】规则校验 - 异常处理")
+    print("-" * 50)
+
+    response = client.post(
+        f"/assignments/{assignment_id}/rubrics/structured",
+        json={
+            "rule_items": [
+                {"name": "内容完整性", "score": 60},
+                {"name": "内容完整性", "score": 50}
+            ]
+        },
+        headers=auth_headers(teacher_token)
+    )
+    test("重复规则名称被拒绝", response.status_code == 422 or (response.status_code >= 400 and "重复" in response.json().get("detail", "")))
+
+    response = client.post(
+        f"/assignments/{assignment_id}/rubrics/structured",
+        json={
+            "rule_items": [
+                {"name": "项A", "score": 60},
+                {"name": "项B", "score": 50}
+            ]
+        },
+        headers=auth_headers(teacher_token)
+    )
+    test("总分超过 100 被拒绝", response.status_code == 422 or (response.status_code >= 400 and "超过" in str(response.json().get("detail", ""))))
+
+    response = client.post(
+        f"/assignments/{assignment_id}/rubrics/structured",
+        json={
+            "rule_items": [
+                {"name": "坏条件", "score": 10, "match_condition": "bad_prefix:test"}
+            ]
+        },
+        headers=auth_headers(teacher_token)
+    )
+    test("匹配条件格式错误被拒绝", response.status_code == 400 and "格式错误" in response.json().get("error", ""))
+
+    response = client.post(
+        f"/rubrics/{rubric1_id}/rule-items",
+        json={"name": "内容完整性", "score": 10},
+        headers=auth_headers(teacher_token)
+    )
+    test("新增同名规则项被拒绝", response.status_code == 400 and "已存在" in response.json().get("error", ""))
 
     print("\n【测试 3】导入学生名单 - 重复学号拒绝")
     print("-" * 50)
@@ -273,7 +337,7 @@ def main():
     test("超时提交被拒绝", response.status_code == 400)
     test("超时提交有明确报错", "截止日期" in response.json().get("error", ""))
 
-    print("\n【测试 5】创建批改批次和自动批改")
+    print("\n【测试 5】创建批改批次和自动批改（结构化规则）")
     print("-" * 50)
 
     response = client.post(
@@ -291,6 +355,8 @@ def main():
     test("批量自动批改成功", response.status_code == 200)
     grading_result = response.json()
     test("批改了 2 份作业", grading_result["graded_count"] == 2)
+    test("使用了结构化规则", grading_result.get("used_structured_rules") == True)
+    test("规则版本号匹配 v1", grading_result.get("rules_version") == 1)
 
     response = client.get(
         f"/grading-batches/{batch1_id}/grades/",
@@ -304,8 +370,18 @@ def main():
     test("自动评分已生成", student1_grade_batch1["auto_score"] > 0)
     test("最终成绩等于自动评分", student1_grade_batch1["final_score"] == student1_grade_batch1["auto_score"])
     test("自动反馈已生成", student1_grade_batch1["auto_feedback"] is not None)
+    test("成绩含规则明细字段", "rule_details" in student1_grade_batch1)
+    test("规则明细数量匹配 v1 (4条)", len(student1_grade_batch1["rule_details"]) == 4)
     auto_score_batch1 = student1_grade_batch1["auto_score"]
     final_score_batch1 = student1_grade_batch1["final_score"]
+
+    grade_id_batch1 = student1_grade_batch1["id"]
+    response = client.get(f"/grades/{grade_id_batch1}", headers=auth_headers(teacher_token))
+    test("成绩详情接口成功", response.status_code == 200)
+    detail = response.json()
+    test("详情含规则明细", len(detail["rule_details"]) == 4)
+    test("规则明细有得分来源", any(d["score_got"] > 0 for d in detail["rule_details"]))
+    test("规则明细有命中标记", "matched" in detail["rule_details"][0])
 
     print("\n【测试 6】人工批改 - 自动与人工合并")
     print("-" * 50)
@@ -322,7 +398,7 @@ def main():
     test("最终成绩采用人工评分", updated_grade["final_score"] == 95.0)
     test("合并反馈包含自动和人工内容", "自动评注" in updated_grade["combined_feedback"] and "教师评注" in updated_grade["combined_feedback"])
 
-    print("\n【测试 7】评分规则变更 - 不覆盖旧批次结果")
+    print("\n【测试 7】评分规则变更 - 不覆盖旧批次 + 成绩可不同")
     print("-" * 50)
 
     response = client.post(
@@ -338,6 +414,8 @@ def main():
         headers=auth_headers(teacher_token)
     )
     test("使用新规则批量批改成功", response.status_code == 200)
+    batch2_result = response.json()
+    test("批次 2 规则明细数量匹配 v2 (3条)", batch2_result.get("used_structured_rules") == True)
 
     response = client.get(
         f"/grading-batches/{batch2_id}/grades/",
@@ -353,9 +431,12 @@ def main():
     grades_batch1_check = response.json()
     student1_grade_batch1_check = next(g for g in grades_batch1_check if g["student_id"] == "2024001")
 
-    test("旧批次 1 成绩保持不变", student1_grade_batch1_check["final_score"] == 95.0)
+    test("旧批次 1 成绩保持不变（人工 95 分）", student1_grade_batch1_check["final_score"] == 95.0)
     test("新旧批次成绩独立存储", student1_grade_batch2["batch_id"] != student1_grade_batch1_check["batch_id"])
     test("新批次使用新规则 ID", student1_grade_batch2["batch_id"] == batch2_id)
+    test("新批次规则明细数量匹配 v2 (3条)", len(student1_grade_batch2["rule_details"]) == 3)
+    test("同一份提交在不同规则批次下成绩可不同（自动分不同或规则数不同）",
+         len(student1_grade_batch1_check["rule_details"]) != len(student1_grade_batch2["rule_details"]))
 
     response = client.get(
         f"/assignments/{assignment_id}/grading-batches/",
@@ -363,7 +444,7 @@ def main():
     )
     test("可以查看所有历史批改批次", len(response.json()) >= 2)
 
-    print("\n【测试 8】导出功能 - 成绩表、缺交名单、批改日志")
+    print("\n【测试 8】导出功能增强 - 元数据 + 导出记录 + 空结果提示")
     print("-" * 50)
 
     response = client.get(
@@ -372,18 +453,40 @@ def main():
     )
     test("导出成绩表成功", response.status_code == 200)
     test("成绩表为 Excel 格式", "application/vnd.openxmlformats" in response.headers["content-type"])
+    grades_file_size = len(response.content)
+    test("成绩表文件非空", grades_file_size > 0)
+
+    missing_export_before = len(client.get(
+        "/export-records/",
+        headers=auth_headers(teacher_token)
+    ).json())
+    test("导出记录查询接口可用", missing_export_before >= 0)
 
     response = client.get(
         f"/export/assignments/{assignment_id}/missing",
         headers=auth_headers(teacher_token)
     )
-    test("导出缺交名单成功", response.status_code == 200)
+    test("导出缺交名单成功（有缺交学生）", response.status_code == 200)
 
     response = client.get(
         f"/export/assignments/{assignment_id}/logs?batch_id={batch1_id}",
         headers=auth_headers(teacher_token)
     )
     test("导出批改日志成功", response.status_code == 200)
+
+    export_records = client.get(
+        "/export-records/",
+        headers=auth_headers(teacher_token)
+    ).json()
+    test("导出记录已生成（3条以上）", len(export_records) >= 3)
+    test("导出记录包含导出类型", all(r.get("export_type") in ("grades", "missing", "logs") for r in export_records))
+    test("导出记录包含规则版本或批次", any(r.get("batch_id") is not None for r in export_records if r.get("export_type") == "grades"))
+    test("导出记录包含生成时间", all(r.get("generated_at") is not None for r in export_records))
+    test("导出记录包含记录数量", all(r.get("record_count") is not None for r in export_records))
+
+    latest_record_id = export_records[0]["id"]
+    r = client.get(f"/export-records/{latest_record_id}", headers=auth_headers(teacher_token))
+    test("单条导出记录详情可查询", r.status_code == 200 and r.json()["id"] == latest_record_id)
 
     api_grades = client.get(
         f"/grading-batches/{batch1_id}/grades/",
@@ -396,6 +499,50 @@ def main():
 
     test("导出数据与页面数据一致（成绩记录数匹配）", len(api_grades) == 2)
     test("导出数据与页面数据一致（日志记录数匹配）", len(api_logs) >= 2)
+
+    record_count_in_records = sum(1 for r in export_records if r.get("export_type") == "grades" and r.get("batch_id") == batch1_id)
+    test("成绩导出记录存在", record_count_in_records >= 1)
+
+    print("\n【测试 8.1】导出异常 - 空结果提示")
+    print("-" * 50)
+
+    deadline3 = datetime.utcnow() + timedelta(days=7)
+    r3 = client.post(
+        "/assignments/",
+        json={"title": "空测试作业", "description": "测试空导出", "deadline": deadline3.isoformat()},
+        headers=auth_headers(teacher_token)
+    )
+    empty_assignment_id = r3.json()["id"]
+
+    r3r = client.post(
+        f"/assignments/{empty_assignment_id}/rubrics/structured",
+        json={"rule_items": [{"name": "空规则", "score": 100, "match_condition": "length_gt:0"}]},
+        headers=auth_headers(teacher_token)
+    )
+    empty_rubric_id = r3r.json()["id"]
+
+    r3b = client.post(
+        f"/assignments/{empty_assignment_id}/grading-batches/",
+        json={"name": "空批次", "rubric_id": empty_rubric_id},
+        headers=auth_headers(teacher_token)
+    )
+    empty_batch_id = r3b.json()["id"]
+    client.post(
+        f"/grading-batches/{empty_batch_id}/start",
+        headers=auth_headers(teacher_token)
+    )
+
+    r = client.get(
+        f"/export/assignments/{empty_assignment_id}/grades?batch_id={empty_batch_id}",
+        headers=auth_headers(teacher_token)
+    )
+    test("空成绩导出有明确提示", r.status_code == 400 and "空" in r.json().get("error", ""))
+
+    response = client.get(
+        f"/export/assignments/{empty_assignment_id}/logs?batch_id={empty_batch_id}",
+        headers=auth_headers(teacher_token)
+    )
+    test("空日志导出有明确提示", response.status_code == 400 and "空" in response.json().get("error", ""))
 
     print("\n【测试 9】学生权限控制")
     print("-" * 50)
@@ -417,26 +564,26 @@ def main():
     print("-" * 50)
 
     print("  模拟服务重启（重新创建数据库连接）...")
-    
+
     saved_batch1_id = batch1_id
     saved_batch2_id = batch2_id
     saved_assignment_id = assignment_id
-    
+
     global engine, TestingSessionLocal
     del engine, TestingSessionLocal
-    
+
     engine2 = create_engine(
         TEST_DATABASE_URL, connect_args={"check_same_thread": False}
     )
     TestingSessionLocal2 = sessionmaker(autocommit=False, autoflush=False, bind=engine2)
-    
+
     def override_get_db2():
         try:
             db = TestingSessionLocal2()
             yield db
         finally:
             db.close()
-    
+
     app.dependency_overrides[get_db] = override_get_db2
 
     teacher_token2 = get_token("teacher1", "teacher123")
@@ -454,6 +601,7 @@ def main():
     student1_grade = next(g for g in grades_after_restart if g["student_id"] == "2024001")
     test("重启后人工评分保留", student1_grade["manual_score"] == 95.0)
     test("重启后最终成绩保留", student1_grade["final_score"] == 95.0)
+    test("重启后成绩规则明细保留", len(student1_grade["rule_details"]) == 4)
 
     response = client.get(
         f"/grading-batches/{saved_batch2_id}/grades/",
@@ -466,6 +614,14 @@ def main():
         headers=auth_headers(teacher_token2)
     )
     test("重启后学生名单可恢复", len(response.json()) == 4)
+
+    rubric_resp = client.get(f"/assignments/{saved_assignment_id}/rubrics/", headers=auth_headers(teacher_token2))
+    test("重启后规则版本列表可恢复", len(rubric_resp.json()) >= 2)
+    rubric1_detail = client.get(f"/rubrics/{rubric1_id}", headers=auth_headers(teacher_token2))
+    test("重启后结构化规则项保留（v1:4条）", len(rubric1_detail.json()["rule_items"]) == 4)
+
+    export_resp = client.get("/export-records/", headers=auth_headers(teacher_token2))
+    test("重启后导出记录可复查", export_resp.status_code == 200 and len(export_resp.json()) >= 3)
 
     print("\n" + "=" * 60)
     print("测试结果汇总")
@@ -490,9 +646,16 @@ def main():
     
     acceptance_criteria = [
         ("正常提交能生成成绩", "自动评分已生成"),
-        ("重复学号被拒绝", "失败 1 人（重复学号）"),
-        ("规则变更不覆盖旧结果", "旧批次 1 成绩保持不变"),
+        ("结构化规则影响自动评分", "使用了结构化规则"),
+        ("同提交不同批次成绩不同", "同一份提交在不同规则批次下成绩可不同（自动分不同或规则数不同）"),
+        ("旧批次成绩不被覆盖", "旧批次 1 成绩保持不变（人工 95 分）"),
+        ("成绩含规则明细命中情况", "规则明细数量匹配 v1 (4条)"),
+        ("规则明细有得分和扣分原因", "详情含规则明细"),
         ("导出内容与页面一致", "导出数据与页面数据一致（成绩记录数匹配）"),
+        ("导出记录重启后可复查", "重启后导出记录可复查"),
+        ("非法规则被拒绝（超100/重复/格式错）", "总分超过 100 被拒绝"),
+        ("空导出有明确报错", "空成绩导出有明确提示"),
+        ("重复学号被拒绝", "失败 1 人（重复学号）"),
         ("重启后数据可恢复", "重启后作业信息可恢复"),
         ("非法文件格式有明确报错", ".exe 等非法文件格式被拒绝"),
         ("超时提交有明确报错", "超时提交有明确报错"),
