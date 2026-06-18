@@ -300,3 +300,151 @@ class AutoGradeRuleResult(BaseModel):
     score_got: float
     deducted: float
     reason: Optional[str]
+
+
+class AppealCreate(BaseModel):
+    grade_id: int
+    rule_detail_id: int
+    appeal_reason: str
+    supplementary_material: Optional[str] = None
+
+    @field_validator("appeal_reason")
+    @classmethod
+    def reason_not_empty(cls, v: str) -> str:
+        if not v or not v.strip():
+            raise ValueError("申诉理由不能为空")
+        return v.strip()
+
+
+class AppealHandle(BaseModel):
+    action: str
+    handle_opinion: str
+    adjust_score_to: Optional[float] = None
+
+    @field_validator("action")
+    @classmethod
+    def validate_action(cls, v: str) -> str:
+        if v not in ("accept", "reject", "adjust"):
+            raise ValueError("action 必须是 accept、reject 或 adjust")
+        return v
+
+    @field_validator("handle_opinion")
+    @classmethod
+    def opinion_not_empty(cls, v: str) -> str:
+        if not v or not v.strip():
+            raise ValueError("处理意见不能为空")
+        return v.strip()
+
+
+class AppealResponse(BaseModel):
+    id: int
+    grade_id: int
+    rule_detail_id: Optional[int]
+    rule_item_id: Optional[int]
+    rule_name: str
+    current_score: float
+    rule_max_score: float
+    appeal_reason: str
+    supplementary_material: Optional[str]
+    student_id: str
+    status: str
+    created_at: datetime
+    handled_at: Optional[datetime]
+    handled_by: Optional[int]
+    handle_opinion: Optional[str]
+    adjust_score_to: Optional[float]
+
+    class Config:
+        from_attributes = True
+
+
+class ScoreAdjustmentResponse(BaseModel):
+    id: int
+    grade_id: int
+    appeal_id: Optional[int]
+    rule_detail_id: Optional[int]
+    rule_name: str
+    original_score: float
+    adjusted_score: float
+    score_diff: float
+    original_final: float
+    adjusted_final: float
+    final_diff: float
+    reason: Optional[str]
+    handled_by: Optional[int]
+    created_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
+class ReviewCreate(BaseModel):
+    grade_id: int
+    result: str
+    comment: Optional[str] = None
+
+    @field_validator("result")
+    @classmethod
+    def validate_result(cls, v: str) -> str:
+        if v not in ("passed", "needs_correction", "disputed"):
+            raise ValueError("result 必须是 passed、needs_correction 或 disputed")
+        return v
+
+
+class ReviewResolve(BaseModel):
+    resolve_note: str
+
+    @field_validator("resolve_note")
+    @classmethod
+    def note_not_empty(cls, v: str) -> str:
+        if not v or not v.strip():
+            raise ValueError("争议解决说明不能为空")
+        return v.strip()
+
+
+class ReviewResponse(BaseModel):
+    id: int
+    grade_id: int
+    reviewer_id: int
+    original_grader_id: Optional[int]
+    result: str
+    comment: Optional[str]
+    created_at: datetime
+    dispute_resolved: bool
+    resolved_at: Optional[datetime]
+    resolved_by: Optional[int]
+    resolve_note: Optional[str]
+
+    class Config:
+        from_attributes = True
+
+
+class GradeFullDetailResponse(BaseModel):
+    id: int
+    submission_id: int
+    batch_id: int
+    student_id: str
+    auto_score: float
+    manual_score: Optional[float]
+    final_score: float
+    original_final_score: float
+    auto_feedback: Optional[str]
+    manual_feedback: Optional[str]
+    combined_feedback: Optional[str]
+    graded_at: datetime
+    graded_by: int
+    archive_status: str
+    archived_at: Optional[datetime]
+    archived_by: Optional[int]
+    review_status: str
+    rule_details: List[GradeRuleDetailResponse] = []
+    appeals: List[AppealResponse] = []
+    reviews: List[ReviewResponse] = []
+    adjustments: List[ScoreAdjustmentResponse] = []
+
+    class Config:
+        from_attributes = True
+
+
+class ArchiveRequest(BaseModel):
+    pass

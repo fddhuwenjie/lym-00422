@@ -666,10 +666,13 @@ def start_grading(
             auto_score=auto_score,
             manual_score=None,
             final_score=final_score,
+            original_final_score=final_score,
             auto_feedback=auto_feedback,
             manual_feedback=None,
             combined_feedback=combined_feedback,
-            graded_by=current_user.id
+            graded_by=current_user.id,
+            archive_status="not_archived",
+            review_status="not_reviewed"
         )
         db.add(db_grade)
         db.flush()
@@ -755,6 +758,12 @@ def update_manual_grade(
     grade = db.query(models.Grade).filter(models.Grade.id == grade_id).first()
     if not grade:
         raise HTTPException(status_code=404, detail="评分记录不存在")
+
+    if grade.archive_status == "archived":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="该成绩已归档，不允许修改。如需修改请先取消归档。"
+        )
     
     if grade_data.manual_score < 0 or grade_data.manual_score > 100:
         raise HTTPException(
@@ -764,10 +773,32 @@ def update_manual_grade(
     
     grade.manual_score = grade_data.manual_score
     grade.manual_feedback = grade_data.manual_feedback
-    grade.final_score = utils.calculate_final_score(grade.auto_score, grade_data.manual_score)
+    old_final = grade.final_score
+    new_final = utils.calculate_final_score(grade.auto_score, grade_data.manual_score)
+    grade.final_score = new_final
+    if grade.original_final_score == 0.0 and old_final == grade.auto_score:
+        grade.original_final_score = old_final
     grade.combined_feedback = utils.combine_feedback(grade.auto_feedback, grade_data.manual_feedback)
     grade.graded_at = datetime.utcnow()
     grade.graded_by = current_user.id
+    
+    if old_final != new_final:
+        submission = db.query(models.Submission).filter(models.Submission.id == grade.submission_id).first()
+        db_adj = models.ScoreAdjustment(
+            grade_id=grade.id,
+            appeal_id=None,
+            rule_detail_id=None,
+            rule_name="[整体人工批改调整]",
+            original_score=old_final,
+            adjusted_score=new_final,
+            score_diff=new_final - old_final,
+            original_final=old_final,
+            adjusted_final=new_final,
+            final_diff=new_final - old_final,
+            reason=f"人工批改整体调整，评注: {grade_data.manual_feedback or '无'}",
+            handled_by=current_user.id
+        )
+        db.add(db_adj)
     
     db_log = models.GradingLog(
         batch_id=grade.batch_id,
@@ -1005,11 +1036,575 @@ def get_export_record(
     return rec
 
 
+@app.post("/appeals/", response_model=schemas.AppealResponse, tags=["申诉与复核"])
+def create_appeal(
+    appeal_data: schemas.AppealCreate,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.require_role(["student"]))
+):
+    grade = db.query(models.Grade).filter(models.Grade.id == appeal_data.grade_id).first()
+    if not grade:
+        raise HTTPException(status_code=404, detail="成绩记录不存在")
+
+    if grade.student_id != current_user.username:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="无权限：只能对自己的成绩提交申诉"
+        )
+
+    rule_detail = db.query(models.GradeRuleDetail).filter(
+        models.GradeRuleDetail.id == appeal_data.rule_detail_id,
+        models.GradeRuleDetail.grade_id == appeal_data.grade_id
+    ).first()
+    if not rule_detail:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"无效规则项：规则明细 ID {appeal_data.rule_detail_id} 不存在或不属于该成绩"
+        )
+
+    existing_pending = db.query(models.Appeal).filter(
+        models.Appeal.grade_id == appeal_data.grade_id,
+        models.Appeal.rule_detail_id == appeal_data.rule_detail_id,
+        models.Appeal.status.in_(["pending", "accepted"])
+    ).first()
+    if existing_pending:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"重复申诉：该规则项（{rule_detail.rule_name}）已有待处理或已通过的申诉，请等待处理完毕后再提交新申诉"
+        )
+
+    db_appeal = models.Appeal(
+        grade_id=appeal_data.grade_id,
+        rule_detail_id=appeal_data.rule_detail_id,
+        rule_item_id=rule_detail.rule_item_id,
+        rule_name=rule_detail.rule_name,
+        current_score=rule_detail.score_got,
+        rule_max_score=rule_detail.rule_score,
+        appeal_reason=appeal_data.appeal_reason,
+        supplementary_material=appeal_data.supplementary_material,
+        student_id=current_user.username,
+        status="pending"
+    )
+    db.add(db_appeal)
+    db.commit()
+    db.refresh(db_appeal)
+    return db_appeal
+
+
+@app.get("/appeals/", response_model=List[schemas.AppealResponse], tags=["申诉与复核"])
+def list_appeals(
+    grade_id: Optional[int] = None,
+    student_id: Optional[str] = None,
+    status: Optional[str] = None,
+    rule_name: Optional[str] = None,
+    skip: int = 0,
+    limit: int = 100,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.get_current_user)
+):
+    query = db.query(models.Appeal)
+    if current_user.role == "student":
+        query = query.filter(models.Appeal.student_id == current_user.username)
+    elif student_id:
+        query = query.filter(models.Appeal.student_id == student_id)
+    if grade_id:
+        query = query.filter(models.Appeal.grade_id == grade_id)
+    if status:
+        query = query.filter(models.Appeal.status == status)
+    if rule_name:
+        query = query.filter(models.Appeal.rule_name.like(f"%{rule_name}%"))
+    appeals = query.order_by(models.Appeal.created_at.desc()).offset(skip).limit(limit).all()
+    return appeals
+
+
+@app.get("/appeals/{appeal_id}", response_model=schemas.AppealResponse, tags=["申诉与复核"])
+def get_appeal_detail(
+    appeal_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.get_current_user)
+):
+    appeal = db.query(models.Appeal).filter(models.Appeal.id == appeal_id).first()
+    if not appeal:
+        raise HTTPException(status_code=404, detail="申诉记录不存在")
+    if current_user.role == "student" and appeal.student_id != current_user.username:
+        raise HTTPException(status_code=403, detail="无权限查看他人申诉")
+    return appeal
+
+
+@app.put("/appeals/{appeal_id}/handle", response_model=schemas.AppealResponse, tags=["申诉与复核"])
+def handle_appeal(
+    appeal_id: int,
+    handle_data: schemas.AppealHandle,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.require_role(["teacher"]))
+):
+    appeal = db.query(models.Appeal).filter(models.Appeal.id == appeal_id).first()
+    if not appeal:
+        raise HTTPException(status_code=404, detail="申诉记录不存在")
+    if appeal.status != "pending":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"申诉已处于 {appeal.status} 状态，不能重复处理"
+        )
+
+    grade = db.query(models.Grade).filter(models.Grade.id == appeal.grade_id).first()
+    if not grade:
+        raise HTTPException(status_code=404, detail="关联成绩不存在")
+
+    if grade.archive_status == "archived":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="该成绩已归档，不允许通过申诉进行修改。如需修改请先取消归档。"
+        )
+
+    rule_detail = db.query(models.GradeRuleDetail).filter(
+        models.GradeRuleDetail.id == appeal.rule_detail_id
+    ).first()
+    if not rule_detail:
+        raise HTTPException(status_code=400, detail="关联规则明细不存在（无效规则项）")
+
+    old_final = grade.final_score
+    old_rule_score = rule_detail.score_got
+    manual_was_set = (grade.manual_score is not None)
+
+    if handle_data.action == "adjust":
+        if handle_data.adjust_score_to is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="调整得分时必须提供 adjust_score_to 参数"
+            )
+        if handle_data.adjust_score_to < 0 or handle_data.adjust_score_to > appeal.rule_max_score:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"调整分数必须在 0 ~ {appeal.rule_max_score} 之间（该规则项满分）"
+            )
+
+        rule_detail.score_got = handle_data.adjust_score_to
+        appeal.status = "adjusted"
+        appeal.adjust_score_to = handle_data.adjust_score_to
+
+        rule_total = sum(rd.score_got for rd in grade.rule_details)
+        rule_total = max(0.0, min(100.0, rule_total))
+        grade.manual_score = None
+        new_final = rule_total
+        grade.auto_score = rule_total
+        grade.final_score = new_final
+
+        db_adj = models.ScoreAdjustment(
+            grade_id=grade.id,
+            appeal_id=appeal.id,
+            rule_detail_id=rule_detail.id,
+            rule_name=rule_detail.rule_name,
+            original_score=old_rule_score,
+            adjusted_score=handle_data.adjust_score_to,
+            score_diff=handle_data.adjust_score_to - old_rule_score,
+            original_final=old_final,
+            adjusted_final=new_final,
+            final_diff=new_final - old_final,
+            reason=f"申诉调整：{handle_data.handle_opinion}",
+            handled_by=current_user.id
+        )
+        db.add(db_adj)
+
+        grade.graded_at = datetime.utcnow()
+        grade.graded_by = current_user.id
+
+    elif handle_data.action == "accept":
+        appeal.status = "accepted"
+        appeal.adjust_score_to = appeal.rule_max_score
+        if old_rule_score < appeal.rule_max_score:
+            rule_detail.score_got = appeal.rule_max_score
+            rule_total = sum(rd.score_got for rd in grade.rule_details)
+            rule_total = max(0.0, min(100.0, rule_total))
+            grade.manual_score = None
+            new_final = rule_total
+            grade.auto_score = rule_total
+            grade.final_score = new_final
+
+            db_adj = models.ScoreAdjustment(
+                grade_id=grade.id,
+                appeal_id=appeal.id,
+                rule_detail_id=rule_detail.id,
+                rule_name=rule_detail.rule_name,
+                original_score=old_rule_score,
+                adjusted_score=appeal.rule_max_score,
+                score_diff=appeal.rule_max_score - old_rule_score,
+                original_final=old_final,
+                adjusted_final=new_final,
+                final_diff=new_final - old_final,
+                reason=f"申诉受理（满分）：{handle_data.handle_opinion}",
+                handled_by=current_user.id
+            )
+            db.add(db_adj)
+            grade.graded_at = datetime.utcnow()
+            grade.graded_by = current_user.id
+        else:
+            new_final = old_final
+
+    elif handle_data.action == "reject":
+        appeal.status = "rejected"
+        new_final = old_final
+
+    appeal.handled_at = datetime.utcnow()
+    appeal.handled_by = current_user.id
+    appeal.handle_opinion = handle_data.handle_opinion
+
+    submission = db.query(models.Submission).filter(models.Submission.id == grade.submission_id).first()
+    db_log = models.GradingLog(
+        batch_id=grade.batch_id,
+        student_id=grade.student_id,
+        student_name=submission.student_name if submission else "",
+        action=f"申诉{appeal.status}",
+        details=f"规则项：{appeal.rule_name}，处理意见：{handle_data.handle_opinion}",
+        created_by=current_user.id
+    )
+    db.add(db_log)
+
+    db.commit()
+    db.refresh(appeal)
+    return appeal
+
+
+@app.post("/reviews/", response_model=schemas.ReviewResponse, tags=["申诉与复核"])
+def create_review(
+    review_data: schemas.ReviewCreate,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.require_role(["teacher"]))
+):
+    grade = db.query(models.Grade).filter(models.Grade.id == review_data.grade_id).first()
+    if not grade:
+        raise HTTPException(status_code=404, detail="成绩记录不存在")
+
+    if grade.graded_by == current_user.id:
+        pass
+    else:
+        existing_review = db.query(models.Review).filter(
+            models.Review.grade_id == review_data.grade_id,
+            models.Review.reviewer_id == current_user.id
+        ).first()
+        if existing_review:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"重复复核：您已对该成绩进行过复核（复核ID: {existing_review.id}，结果: {existing_review.result}）"
+            )
+
+    db_review = models.Review(
+        grade_id=review_data.grade_id,
+        reviewer_id=current_user.id,
+        original_grader_id=grade.graded_by,
+        result=review_data.result,
+        comment=review_data.comment,
+        dispute_resolved=(review_data.result != "disputed")
+    )
+    db.add(db_review)
+    db.flush()
+
+    if review_data.result == "passed":
+        if grade.review_status not in ("disputed", "needs_correction"):
+            grade.review_status = "passed"
+    elif review_data.result == "needs_correction":
+        grade.review_status = "needs_correction"
+    elif review_data.result == "disputed":
+        grade.review_status = "disputed"
+
+    submission = db.query(models.Submission).filter(models.Submission.id == grade.submission_id).first()
+    result_text = {"passed": "通过", "needs_correction": "需修正", "disputed": "存在争议"}
+    db_log = models.GradingLog(
+        batch_id=grade.batch_id,
+        student_id=grade.student_id,
+        student_name=submission.student_name if submission else "",
+        action=f"二次复核（抽检）",
+        details=f"复核结果：{result_text.get(review_data.result, review_data.result)}，评注：{review_data.comment or '无'}",
+        created_by=current_user.id
+    )
+    db.add(db_log)
+
+    db.commit()
+    db.refresh(db_review)
+    return db_review
+
+
+@app.get("/reviews/", response_model=List[schemas.ReviewResponse], tags=["申诉与复核"])
+def list_reviews(
+    grade_id: Optional[int] = None,
+    reviewer_id: Optional[int] = None,
+    result: Optional[str] = None,
+    dispute_resolved: Optional[bool] = None,
+    skip: int = 0,
+    limit: int = 100,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.require_role(["teacher"]))
+):
+    query = db.query(models.Review)
+    if grade_id:
+        query = query.filter(models.Review.grade_id == grade_id)
+    if reviewer_id:
+        query = query.filter(models.Review.reviewer_id == reviewer_id)
+    if result:
+        query = query.filter(models.Review.result == result)
+    if dispute_resolved is not None:
+        query = query.filter(models.Review.dispute_resolved == dispute_resolved)
+    reviews = query.order_by(models.Review.created_at.desc()).offset(skip).limit(limit).all()
+    return reviews
+
+
+@app.put("/reviews/{review_id}/resolve", response_model=schemas.ReviewResponse, tags=["申诉与复核"])
+def resolve_review_dispute(
+    review_id: int,
+    resolve_data: schemas.ReviewResolve,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.require_role(["teacher"]))
+):
+    review = db.query(models.Review).filter(models.Review.id == review_id).first()
+    if not review:
+        raise HTTPException(status_code=404, detail="复核记录不存在")
+    if review.result != "disputed":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="该复核结果不是争议状态，无需解决"
+        )
+    if review.dispute_resolved:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="该争议已解决，无需重复处理"
+        )
+
+    review.dispute_resolved = True
+    review.resolved_at = datetime.utcnow()
+    review.resolved_by = current_user.id
+    review.resolve_note = resolve_data.resolve_note
+
+    grade = db.query(models.Grade).filter(models.Grade.id == review.grade_id).first()
+    if grade:
+        other_disputed = db.query(models.Review).filter(
+            models.Review.grade_id == grade.id,
+            models.Review.result == "disputed",
+            models.Review.dispute_resolved == False,
+            models.Review.id != review.id
+        ).count()
+        if other_disputed == 0:
+            if grade.review_status == "disputed":
+                grade.review_status = "passed"
+
+    db.commit()
+    db.refresh(review)
+    return review
+
+
+@app.post("/grades/{grade_id}/archive", response_model=schemas.GradeFullDetailResponse, tags=["申诉与复核"])
+def archive_grade(
+    grade_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.require_role(["teacher"]))
+):
+    grade = db.query(models.Grade).filter(models.Grade.id == grade_id).first()
+    if not grade:
+        raise HTTPException(status_code=404, detail="成绩记录不存在")
+    if grade.archive_status == "archived":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="该成绩已经归档，无需重复操作"
+        )
+
+    pending_appeals = db.query(models.Appeal).filter(
+        models.Appeal.grade_id == grade_id,
+        models.Appeal.status == "pending"
+    ).count()
+    if pending_appeals > 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"归档被拒绝：该成绩仍有 {pending_appeals} 条待处理申诉，申诉全部处理完毕后方可归档"
+        )
+
+    disputed_reviews = db.query(models.Review).filter(
+        models.Review.grade_id == grade_id,
+        models.Review.result == "disputed",
+        models.Review.dispute_resolved == False
+    ).count()
+    if disputed_reviews > 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"归档被拒绝：该成绩存在 {disputed_reviews} 项未解决的复核争议，请先解决所有争议后再归档"
+        )
+
+    grade.archive_status = "archived"
+    grade.archived_at = datetime.utcnow()
+    grade.archived_by = current_user.id
+
+    submission = db.query(models.Submission).filter(models.Submission.id == grade.submission_id).first()
+    db_log = models.GradingLog(
+        batch_id=grade.batch_id,
+        student_id=grade.student_id,
+        student_name=submission.student_name if submission else "",
+        action="成绩归档",
+        details=f"最终成绩：{grade.final_score}分",
+        created_by=current_user.id
+    )
+    db.add(db_log)
+
+    db.commit()
+    db.refresh(grade)
+    return grade
+
+
+@app.post("/grades/{grade_id}/unarchive", response_model=schemas.GradeFullDetailResponse, tags=["申诉与复核"])
+def unarchive_grade(
+    grade_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.require_role(["teacher"]))
+):
+    grade = db.query(models.Grade).filter(models.Grade.id == grade_id).first()
+    if not grade:
+        raise HTTPException(status_code=404, detail="成绩记录不存在")
+    if grade.archive_status != "archived":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="该成绩未归档，无需取消归档"
+        )
+    grade.archive_status = "not_archived"
+    grade.archived_at = None
+    grade.archived_by = None
+
+    db.commit()
+    db.refresh(grade)
+    return grade
+
+
+@app.get("/grades/full-detail/{grade_id}", response_model=schemas.GradeFullDetailResponse, tags=["成绩查询"])
+def get_grade_full_detail(
+    grade_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.get_current_user)
+):
+    grade = db.query(models.Grade).filter(models.Grade.id == grade_id).first()
+    if not grade:
+        raise HTTPException(status_code=404, detail="评分记录不存在")
+    if current_user.role == "student" and grade.student_id != current_user.username:
+        raise HTTPException(status_code=403, detail="您无权查看他人的成绩")
+    return grade
+
+
+@app.get("/grades/filter/", response_model=List[schemas.GradeFullDetailResponse], tags=["成绩查询"])
+def filter_grades(
+    batch_id: Optional[int] = None,
+    student_id: Optional[str] = None,
+    rule_name: Optional[str] = None,
+    appeal_status: Optional[str] = None,
+    review_status: Optional[str] = None,
+    archive_status: Optional[str] = None,
+    min_final: Optional[float] = None,
+    max_final: Optional[float] = None,
+    skip: int = 0,
+    limit: int = 100,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.get_current_user)
+):
+    query = db.query(models.Grade)
+
+    if current_user.role == "student":
+        query = query.filter(models.Grade.student_id == current_user.username)
+    elif student_id:
+        query = query.filter(models.Grade.student_id == student_id)
+
+    if batch_id:
+        query = query.filter(models.Grade.batch_id == batch_id)
+    if review_status:
+        query = query.filter(models.Grade.review_status == review_status)
+    if archive_status:
+        query = query.filter(models.Grade.archive_status == archive_status)
+    if min_final is not None:
+        query = query.filter(models.Grade.final_score >= min_final)
+    if max_final is not None:
+        query = query.filter(models.Grade.final_score <= max_final)
+
+    grades = query.order_by(models.Grade.graded_at.desc()).offset(skip).limit(limit).all()
+    result = []
+    for g in grades:
+        match_rule = True
+        if rule_name:
+            match_rule = any(rule_name in rd.rule_name for rd in g.rule_details)
+        match_appeal = True
+        if appeal_status:
+            if appeal_status == "none":
+                match_appeal = len(g.appeals) == 0
+            else:
+                match_appeal = any(a.status == appeal_status for a in g.appeals)
+        if match_rule and match_appeal:
+            result.append(g)
+    return result
+
+
+@app.get("/adjustments/", response_model=List[schemas.ScoreAdjustmentResponse], tags=["申诉与复核"])
+def list_adjustments(
+    grade_id: Optional[int] = None,
+    appeal_id: Optional[int] = None,
+    rule_name: Optional[str] = None,
+    skip: int = 0,
+    limit: int = 100,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.require_role(["teacher"]))
+):
+    query = db.query(models.ScoreAdjustment)
+    if grade_id:
+        query = query.filter(models.ScoreAdjustment.grade_id == grade_id)
+    if appeal_id:
+        query = query.filter(models.ScoreAdjustment.appeal_id == appeal_id)
+    if rule_name:
+        query = query.filter(models.ScoreAdjustment.rule_name.like(f"%{rule_name}%"))
+    adjustments = query.order_by(models.ScoreAdjustment.created_at.desc()).offset(skip).limit(limit).all()
+    return adjustments
+
+
+@app.get("/export/assignments/{assignment_id}/quality-inspection", tags=["导出功能"])
+def export_quality_inspection(
+    assignment_id: int,
+    batch_id: Optional[int] = None,
+    student_id: Optional[str] = None,
+    appeal_status: Optional[str] = None,
+    review_status: Optional[str] = None,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.require_role(["teacher"]))
+):
+    qp = {
+        "batch_id": batch_id,
+        "student_id": student_id,
+        "appeal_status": appeal_status,
+        "review_status": review_status
+    }
+    excel_data, record_count, meta_info = exporter.export_quality_inspection_to_excel(
+        db, assignment_id, batch_id=batch_id, student_id=student_id,
+        appeal_status=appeal_status, review_status=review_status, query_params=qp
+    )
+    from urllib.parse import quote
+    filename = f"质检报告_作业{assignment_id}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
+
+    _save_export_record(
+        db=db,
+        export_type="quality_inspection",
+        assignment_id=assignment_id,
+        batch_id=meta_info.get("batch_id"),
+        rubric_version=meta_info.get("rubric_version"),
+        query_params=qp,
+        generated_by=current_user.id,
+        filename=filename,
+        record_count=record_count,
+        note=f"作业: {meta_info['assignment_title']}, 质检导出"
+    )
+
+    return StreamingResponse(
+        io.BytesIO(excel_data),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}"
+        }
+    )
+
+
 @app.get("/", tags=["根路径"])
 async def root():
     return {
         "message": "课程作业批改平台 API",
-        "version": "1.0.0",
+        "version": "1.1.0",
         "docs": "/docs",
         "default_accounts": {
             "teacher": {"username": "teacher1", "password": "teacher123"},
@@ -1017,7 +1612,15 @@ async def root():
                 {"username": "2024001", "password": "student123"},
                 {"username": "2024002", "password": "student123"}
             ]
-        }
+        },
+        "new_features": [
+            "复核申诉与批改质检",
+            "学生针对规则项提交申诉",
+            "教师受理/驳回/调整得分+自动重算",
+            "二次复核抽检（通过/需修正/争议）",
+            "成绩归档控制（争议未解决不能归档）",
+            "多维度筛选与质检导出"
+        ]
     }
 
 

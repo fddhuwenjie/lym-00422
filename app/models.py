@@ -136,15 +136,23 @@ class Grade(Base):
     auto_score = Column(Float, default=0.0)
     manual_score = Column(Float)
     final_score = Column(Float, default=0.0)
+    original_final_score = Column(Float, default=0.0)
     auto_feedback = Column(Text)
     manual_feedback = Column(Text)
     combined_feedback = Column(Text)
     graded_at = Column(DateTime, default=datetime.utcnow)
     graded_by = Column(Integer, ForeignKey("users.id"))
+    archive_status = Column(String, default="not_archived")
+    archived_at = Column(DateTime, nullable=True)
+    archived_by = Column(Integer, ForeignKey("users.id"), nullable=True)
+    review_status = Column(String, default="not_reviewed")
 
     submission = relationship("Submission", back_populates="grades")
     batch = relationship("GradingBatch", back_populates="grades")
     rule_details = relationship("GradeRuleDetail", back_populates="grade", cascade="all, delete-orphan")
+    appeals = relationship("Appeal", back_populates="grade", cascade="all, delete-orphan")
+    reviews = relationship("Review", back_populates="grade", cascade="all, delete-orphan")
+    adjustments = relationship("ScoreAdjustment", back_populates="grade", cascade="all, delete-orphan")
 
 
 class GradingLog(Base):
@@ -176,3 +184,70 @@ class ExportRecord(Base):
     filename = Column(String(500))
     record_count = Column(Integer, default=0)
     note = Column(Text, nullable=True)
+
+
+class Appeal(Base):
+    __tablename__ = "appeals"
+
+    id = Column(Integer, primary_key=True, index=True)
+    grade_id = Column(Integer, ForeignKey("grades.id"), nullable=False)
+    rule_detail_id = Column(Integer, ForeignKey("grade_rule_details.id"), nullable=True)
+    rule_item_id = Column(Integer, ForeignKey("rubric_rule_items.id"), nullable=True)
+    rule_name = Column(String(200), nullable=False)
+    current_score = Column(Float, nullable=False, default=0.0)
+    rule_max_score = Column(Float, nullable=False, default=0.0)
+    appeal_reason = Column(Text, nullable=False)
+    supplementary_material = Column(Text, nullable=True)
+    student_id = Column(String, index=True, nullable=False)
+    status = Column(String(50), default="pending")
+    created_at = Column(DateTime, default=datetime.utcnow)
+    handled_at = Column(DateTime, nullable=True)
+    handled_by = Column(Integer, ForeignKey("users.id"), nullable=True)
+    handle_opinion = Column(Text, nullable=True)
+    adjust_score_to = Column(Float, nullable=True)
+
+    grade = relationship("Grade", back_populates="appeals")
+    rule_detail = relationship("GradeRuleDetail")
+    rule_item = relationship("RubricRuleItem")
+
+
+class ScoreAdjustment(Base):
+    __tablename__ = "score_adjustments"
+
+    id = Column(Integer, primary_key=True, index=True)
+    grade_id = Column(Integer, ForeignKey("grades.id"), nullable=False)
+    appeal_id = Column(Integer, ForeignKey("appeals.id"), nullable=True)
+    rule_detail_id = Column(Integer, ForeignKey("grade_rule_details.id"), nullable=True)
+    rule_name = Column(String(200), nullable=False)
+    original_score = Column(Float, nullable=False, default=0.0)
+    adjusted_score = Column(Float, nullable=False, default=0.0)
+    score_diff = Column(Float, nullable=False, default=0.0)
+    original_final = Column(Float, nullable=False, default=0.0)
+    adjusted_final = Column(Float, nullable=False, default=0.0)
+    final_diff = Column(Float, nullable=False, default=0.0)
+    reason = Column(Text, nullable=True)
+    handled_by = Column(Integer, ForeignKey("users.id"))
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    grade = relationship("Grade", back_populates="adjustments")
+    appeal = relationship("Appeal")
+    rule_detail = relationship("GradeRuleDetail")
+
+
+class Review(Base):
+    __tablename__ = "reviews"
+
+    id = Column(Integer, primary_key=True, index=True)
+    grade_id = Column(Integer, ForeignKey("grades.id"), nullable=False)
+    reviewer_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    original_grader_id = Column(Integer, ForeignKey("users.id"), nullable=True)
+    result = Column(String(50), nullable=False)
+    comment = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    dispute_resolved = Column(Boolean, default=False)
+    resolved_at = Column(DateTime, nullable=True)
+    resolved_by = Column(Integer, ForeignKey("users.id"), nullable=True)
+    resolve_note = Column(Text, nullable=True)
+
+    grade = relationship("Grade", back_populates="reviews")
+    reviewer = relationship("User", foreign_keys=[reviewer_id])
