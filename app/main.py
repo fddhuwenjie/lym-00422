@@ -1276,17 +1276,20 @@ def create_review(
         raise HTTPException(status_code=404, detail="成绩记录不存在")
 
     if grade.graded_by == current_user.id:
-        pass
-    else:
-        existing_review = db.query(models.Review).filter(
-            models.Review.grade_id == review_data.grade_id,
-            models.Review.reviewer_id == current_user.id
-        ).first()
-        if existing_review:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"重复复核：您已对该成绩进行过复核（复核ID: {existing_review.id}，结果: {existing_review.result}）"
-            )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="复核人必须与原批改人不同，不能复核您自己批改的成绩（抽检独立性要求）"
+        )
+
+    existing_review = db.query(models.Review).filter(
+        models.Review.grade_id == review_data.grade_id,
+        models.Review.reviewer_id == current_user.id
+    ).first()
+    if existing_review:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"重复复核：您已对该成绩进行过复核（复核ID: {existing_review.id}，结果: {existing_review.result}）"
+        )
 
     db_review = models.Review(
         grade_id=review_data.grade_id,

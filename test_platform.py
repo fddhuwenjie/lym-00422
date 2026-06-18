@@ -6,6 +6,8 @@ import time
 from datetime import datetime, timedelta
 import json
 
+import pandas as pd
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from fastapi.testclient import TestClient
@@ -626,6 +628,17 @@ def main():
     teacher2_token = get_token("teacher2", "teacher456")
     me_resp = client.get("/users/me/", headers=auth_headers(teacher2_token))
     test("第二名教师创建并认证成功", me_resp.status_code == 200 and me_resp.json()["role"] == "teacher")
+
+    client.post("/users/", json={"username": "teacher3", "password": "teacher789", "role": "teacher"})
+    teacher3_token = get_token("teacher3", "teacher789")
+    me3_resp = client.get("/users/me/", headers=auth_headers(teacher3_token))
+    test("第三名教师创建并认证成功", me3_resp.status_code == 200 and me3_resp.json()["role"] == "teacher")
+
+    client.post("/users/", json={"username": "teacher4", "password": "teacherabc", "role": "teacher"})
+    teacher4_token = get_token("teacher4", "teacherabc")
+    me4_resp = client.get("/users/me/", headers=auth_headers(teacher4_token))
+    test("第四名教师创建并认证成功", me4_resp.status_code == 200 and me4_resp.json()["role"] == "teacher")
+
     teacher_token = teacher_token2
 
     print("\n【测试 11】学生提交申诉 - 关联规则项")
@@ -912,6 +925,29 @@ def main():
 
     s2_before = client.get(f"/grades/full-detail/{s2_grade_id}", headers=auth_headers(teacher_token)).json()
     s2_final_before = s2_before["final_score"]
+
+    self_review_fail = client.post(
+        "/reviews/",
+        json={
+            "grade_id": s2_grade_id,
+            "result": "passed",
+            "comment": "原批改人试图复核自己的成绩"
+        },
+        headers=auth_headers(teacher_token)
+    )
+    test("原批改教师不能复核自己的成绩（抽检独立性）", self_review_fail.status_code == 403 and "必须与原批改人不同" in self_review_fail.json().get("error", ""))
+
+    self_dispute_fail = client.post(
+        "/reviews/",
+        json={
+            "grade_id": s1_grade_id,
+            "result": "disputed",
+            "comment": "原批改人试图对自己批改的成绩发起争议"
+        },
+        headers=auth_headers(teacher_token)
+    )
+    test("原批改教师不能对自己的成绩发起争议", self_dispute_fail.status_code == 403)
+
     review3_resp = client.post(
         "/reviews/",
         json={
@@ -919,14 +955,15 @@ def main():
             "result": "disputed",
             "comment": "对学生2该成绩存在重大疑问，需要共同讨论。"
         },
-        headers=auth_headers(teacher_token)
+        headers=auth_headers(teacher3_token)
     )
-    test("原批改教师（teacher1）对学生2成绩标记为争议（disputed）成功", review3_resp.status_code == 200)
+    test("第三名教师（teacher3）对学生2成绩标记为争议（disputed）成功", review3_resp.status_code == 200)
     review3_id = review3_resp.json()["id"]
 
     s2_detail_final = client.get(f"/grades/full-detail/{s2_grade_id}", headers=auth_headers(teacher_token)).json()
     test("争议状态下 review_status 为 disputed", s2_detail_final["review_status"] == "disputed")
     test("争议复核记录 dispute_resolved 为 False", review3_resp.json()["dispute_resolved"] == False)
+    test("争议记录包含发起人（reviewer_id）", review3_resp.json().get("reviewer_id") is not None)
 
     print("\n【测试 13.1】复核异常 - 重复复核/无权限/争议解决")
     print("-" * 50)
@@ -952,9 +989,10 @@ def main():
     )
     test("争议解决接口成功", resolve_resp.status_code == 200)
     test("解决后 dispute_resolved 为 True", resolve_resp.json()["dispute_resolved"] == True)
-    test("解决后记录了解决人ID", resolve_resp.json().get("resolved_by") is not None)
+    test("解决后记录了解决人ID（resolved_by）", resolve_resp.json().get("resolved_by") is not None)
     test("解决后记录了解决时间", resolve_resp.json().get("resolved_at") is not None)
     test("解决后记录了解决说明", resolve_resp.json().get("resolve_note") is not None)
+    test("解决后发起人（reviewer_id）保留", resolve_resp.json().get("reviewer_id") is not None)
 
     dup_resolve = client.put(
         f"/reviews/{review3_id}/resolve",
@@ -992,7 +1030,7 @@ def main():
     review4_resp = client.post(
         "/reviews/",
         json={"grade_id": s2_grade_id, "result": "disputed", "comment": "故意标记争议以测试归档阻塞"},
-        headers=auth_headers(teacher_token)
+        headers=auth_headers(teacher4_token)
     )
     review4_id = review4_resp.json()["id"]
     archive_fail2 = client.post(
@@ -1146,6 +1184,95 @@ def main():
     )
     no_data_status_ok = (qi_export_no_data.status_code == 400)
     test("质检导出筛空时有明确提示", no_data_status_ok and "空" in qi_export_no_data.json().get("error", ""))
+
+    print("\n【测试 16.1】质检导出文件内容逐字段校验")
+    print("-" * 50)
+
+    qi_resp2 = client.get(
+        f"/export/assignments/{saved_assignment_id}/quality-inspection?batch_id={saved_batch1_id}",
+        headers=auth_headers(teacher_token)
+    )
+    test("质检导出接口二次调用成功", qi_resp2.status_code == 200)
+
+    excel_file = io.BytesIO(qi_resp2.content)
+    xls = pd.ExcelFile(excel_file)
+    expected_sheets = ["质检导出元信息", "质检总览（成绩汇总）", "原成绩规则明细", "申诉记录", "二次复核记录", "成绩调整明细"]
+    test("质检导出包含所有6个Sheet", all(s in xls.sheet_names for s in expected_sheets))
+
+    df_meta = pd.read_excel(excel_file, sheet_name="质检导出元信息")
+    meta_dict = dict(zip(df_meta.iloc[:, 0], df_meta.iloc[:, 1]))
+    test("质检导出元信息包含生成时间", "质检报告生成时间" in meta_dict or "生成时间" in meta_dict)
+    export_gen_time = meta_dict.get("质检报告生成时间", meta_dict.get("生成时间", ""))
+    test("质检导出生成时间非空", len(str(export_gen_time)) > 0)
+    test("质检导出元信息包含记录数量", "记录数量" in meta_dict and int(meta_dict["记录数量"]) == expected_count_in_qi)
+
+    df_summary = pd.read_excel(excel_file, sheet_name="质检总览（成绩汇总）")
+    test("质检总览行数与接口成绩条数一致", len(df_summary) == len(api_grades))
+    for _, row in df_summary.iterrows():
+        sid = str(row["学号"])
+        api_g = next((g for g in api_grades if g["student_id"] == sid), None)
+        test(f"学生{sid}在API中存在", api_g is not None)
+        if api_g:
+            test(f"学生{sid}最终成绩与API一致", abs(float(row["最终成绩"]) - float(api_g["final_score"])) < 0.01)
+            test(f"学生{sid}原始成绩与API一致", abs(float(row["原始成绩"]) - float(api_g["original_final_score"])) < 0.01)
+
+    df_rules = pd.read_excel(excel_file, sheet_name="原成绩规则明细")
+    api_rule_count = sum(len(g["rule_details"]) for g in api_grades)
+    test("规则明细行数与API一致", len(df_rules) == api_rule_count)
+    for _, row in df_rules.iterrows():
+        sid = str(row["学号"])
+        rname = str(row["规则项名称"])
+        api_g = next((g for g in api_grades if g["student_id"] == sid), None)
+        if api_g:
+            rd = next((r for r in api_g["rule_details"] if r["rule_name"] == rname), None)
+            if rd:
+                test(f"学生{sid}规则{rname}得分与API一致", abs(float(row["实际得分"]) - float(rd["score_got"])) < 0.01)
+                test(f"学生{sid}规则{rname}满分与API一致", abs(float(row["规则满分"]) - float(rd["rule_score"])) < 0.01)
+
+    df_appeals = pd.read_excel(excel_file, sheet_name="申诉记录")
+    api_pending = [a for a in api_appeals if a.get("status") in ("pending", "accepted", "rejected", "adjusted")]
+    test("申诉记录存在（行数>0）", len(df_appeals) > 0)
+    if len(df_appeals) > 0 and "申诉ID" in df_appeals.columns:
+        for _, row in df_appeals.iterrows():
+            aid = int(row["申诉ID"])
+            api_a = next((a for a in api_appeals if a["id"] == aid), None)
+            if api_a:
+                test(f"申诉{aid}状态与API一致", str(row["申诉状态"]) == {"pending":"待处理","accepted":"已受理","rejected":"已驳回","adjusted":"已调整"}.get(api_a["status"], api_a["status"]))
+                test(f"申诉{aid}规则名与API一致", str(row["规则项名称"]) == api_a["rule_name"])
+                test(f"申诉{aid}申诉时得分与API一致", abs(float(row["申诉时得分"]) - float(api_a["current_score"])) < 0.01)
+                test(f"申诉{aid}申诉理由与API一致", str(row["申诉理由"]).strip() == str(api_a["appeal_reason"]).strip())
+                if api_a.get("handle_opinion") and "处理意见" in df_appeals.columns:
+                    test(f"申诉{aid}处理意见与API一致", str(row["处理意见"]).strip() == str(api_a["handle_opinion"]).strip())
+
+    df_reviews = pd.read_excel(excel_file, sheet_name="二次复核记录")
+    test("复核记录存在（行数>0）", len(df_reviews) > 0)
+    if len(df_reviews) > 0 and "复核ID" in df_reviews.columns:
+        for _, row in df_reviews.iterrows():
+            rid = int(row["复核ID"])
+            api_r = next((r for r in api_reviews if r["id"] == rid), None)
+            if api_r:
+                result_map = {"passed": "通过", "needs_correction": "需修正", "disputed": "存在争议"}
+                test(f"复核{rid}结果与API一致", str(row["复核结果"]) == result_map.get(api_r["result"], api_r["result"]))
+                test(f"复核{rid}发起人（reviewer_id）与API一致", int(row["复核人ID"]) == api_r["reviewer_id"])
+                if api_r.get("resolved_by") and "解决人ID" in df_appeals.columns:
+                    test(f"复核{rid}解决人ID与API一致", int(row["解决人ID"]) == api_r["resolved_by"])
+
+    df_adjust = pd.read_excel(excel_file, sheet_name="成绩调整明细")
+    test("调整明细存在（行数>0）", len(df_adjust) > 0)
+    if len(df_adjust) > 0 and "调整ID" in df_adjust.columns:
+        for _, row in df_adjust.iterrows():
+            adj_id = int(row["调整ID"])
+            api_adj = next((a for a in api_adjustments if a["id"] == adj_id), None)
+            if api_adj:
+                test(f"调整{adj_id}规则名与API一致", str(row["规则项名称"]) == api_adj["rule_name"])
+                test(f"调整{adj_id}原得分与API一致", abs(float(row["规则项原得分"]) - float(api_adj["original_score"])) < 0.01)
+                test(f"调整{adj_id}调整后得分与API一致", abs(float(row["规则项调整后得分"]) - float(api_adj["adjusted_score"])) < 0.01)
+                test(f"调整{adj_id}分值差与API一致", abs(float(row["规则项分值差"]) - float(api_adj["score_diff"])) < 0.01)
+                test(f"调整{adj_id}调整前最终成绩与API一致", abs(float(row["调整前最终成绩"]) - float(api_adj["original_final"])) < 0.01)
+                test(f"调整{adj_id}调整后最终成绩与API一致", abs(float(row["调整后最终成绩"]) - float(api_adj["adjusted_final"])) < 0.01)
+                test(f"调整{adj_id}最终成绩差值与API一致", abs(float(row["最终成绩差值"]) - float(api_adj["final_diff"])) < 0.01)
+                if api_adj.get("handled_by") and "处理人ID" in df_adjust.columns:
+                    test(f"调整{adj_id}处理人与API一致", int(row["处理人ID"]) == api_adj["handled_by"])
 
     print("\n【测试 17】重启后申诉、复核、调整明细和导出记录都能复查")
     print("-" * 50)
